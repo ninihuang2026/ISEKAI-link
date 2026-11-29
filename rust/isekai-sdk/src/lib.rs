@@ -37,10 +37,16 @@
 //!
 //! # What is not here yet
 //!
-//! `inspect().paths()` and `inspect().observed()` — both read **per-connection**
-//! state (the `path_preference` machine and `ObservedAddresses` belong to a
-//! session), so they arrive with `connect()` and `listen()`. Those are §7's
-//! remaining stages, along with the port surface and the notifications.
+//! `listen()` — the receiving side, which is §7's next stage. And **no port
+//! surface**: forwarding a local port over a session is `portal-core`'s own
+//! wire protocol (`frame::{Open, Status}`), and the camera FFI has no port
+//! concept at all, so a facade that carried it would be promising one
+//! application's protocol. The sessions this crate hands back are where each
+//! application puts its own.
+//!
+//! `inspect().paths()` is not here either: the summary a session can give of
+//! its paths needs a reader that does not exist below yet. What does exist is
+//! on the session — `observed_address`, `connection`, `ended`, `local_addr`.
 //!
 //! # Two kinds of call, and they authenticate differently
 //!
@@ -59,6 +65,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,7 +97,14 @@ use isekai_p2p::agent::{MasqueH3Transport, ProxyClient};
 // §3.3 needs an Endpoint Token before it can ask anything, so this is the error
 // a caller of the facade meets first — and reading it takes
 // [`TokenError::outcome`], which is the same `Outcome` vocabulary as the rest.
-pub use isekai_p2p::TokenError;
+pub use isekai_p2p::{ConnectError, TokenError};
+// **The session is `isekai-p2p`'s type, not a wrapper** (D9 = A, §3.5 stage 2).
+// Wrapping it would mean keeping a second name in step with it for no gain —
+// what this crate adds is one way in, and the readers a session already has
+// (`ended`, `connection`, `observed_address`, `local_addr`) are the ones a
+// caller wants.
+pub use isekai_p2p::agent::{Candidate, CandidateType, RelayOptions};
+pub use isekai_p2p::InitiatorSession;
 // **What the accessors answer with has to be nameable.** A caller that depends
 // on the facade alone would otherwise be unable to write the type of a `Grant`
 // it just made, or to match on `Made`. `reading` goes out for the same reason
@@ -559,6 +573,45 @@ impl Sdk {
         }
     }
 
+    /// Connect to a peer's listener (§3.5).
+    ///
+    /// **Six ways in, one name.** `isekai-p2p` has `connect`,
+    /// `connect_with_options`, `connect_with_token`,
+    /// `connect_with_token_and_options`, `connect_with_grant` and
+    /// `connect_with_grant_and_token`; the differences are an authorization, a
+    /// token and a set of relay options, which is what [`Connecting`]'s
+    /// setters are. The token is this handle's own — already minted, already
+    /// cached — so nothing here spends a round trip re-issuing one.
+    ///
+    /// `listener_id` is the peer's listener, as [`Grant`] or a listing names
+    /// it.
+    pub fn connect(&self, listener_id: &str) -> Connecting<'_> {
+        Connecting {
+            sdk: self,
+            listener_id: listener_id.to_owned(),
+            candidates: Vec::new(),
+            // **Loopback, because the leg goes to the relay through the MASQUE
+            // tunnel** — the same bind `portal-core`'s tested path uses. A
+            // caller putting the leg on a real interface says so with
+            // [`Connecting::bind`].
+            local_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            options: RelayOptions {
+                // **Required for migration**, which is the point of this stack:
+                // the direct path is opened *from* this leg's binding, and
+                // without it the leg gets a connected socket no other path can
+                // share (`RelayOptions::unconnected`'s own documentation).
+                unconnected: true,
+                // The crate's shared registration. An app whose own QUIC
+                // connection has to share a binding with the leg passes its
+                // registration through `relay_options`, because binding lookup
+                // is per-registration.
+                registration: None,
+                // Never from configuration; see the field's documentation.
+                datapath_hook: None,
+            },
+        }
+    }
+
     /// Look at the network this handle would use (§3.6).
     pub fn inspect(&self) -> Inspect<'_> {
         Inspect(self)
@@ -696,6 +749,18 @@ impl Sdk {
         (Instant::now() < control.stale_at).then(|| control.client.clone())
     }
 
+    /// The same, for a connect's failure.
+    ///
+    /// **The proxy arm is the only one that says anything about the client.**
+    /// A relay leg that did not stand up says nothing about the control-plane
+    /// connection, and an answer with no relay edge came back over a client
+    /// that worked.
+    fn forget_if_spent_by_connect(&self, error: &ConnectError) {
+        if let ConnectError::Proxy { source } = error {
+            self.forget_if_spent(source);
+        }
+    }
+
     /// Drop the cached client if this answer says it is spent.
     fn forget_if_spent(&self, error: &ProxyError) {
         if spent(error) {
@@ -754,6 +819,14 @@ fn ticket_to_redeem(input: &str, configured: &str) -> Result<String, SdkError> {
 /// it would turn one refusal into a new tunnel per call.
 fn spent(error: &ProxyError) -> bool {
     matches!(error, ProxyError::Transport(_)) || token_refused(error)
+}
+
+/// Whether a connect failed because the proxy refused the Endpoint Token.
+///
+/// Only the proxy arm can: a relay leg that did not come up was never shown a
+/// token, and an unusable answer came back over one that was accepted.
+fn connect_token_refused(error: &ConnectError) -> bool {
+    matches!(error, ConnectError::Proxy { source } if token_refused(source))
 }
 
 /// Whether the proxy refused the Endpoint Token itself.
@@ -853,6 +926,12 @@ pub enum SdkError {
         /// The authority this handle is configured for.
         configured: String,
     },
+    /// The session did not come up.
+    ///
+    /// Read through [`ConnectError::outcome`]: its arms say whether the control
+    /// plane refused, whether the answer was unusable, or whether the relay leg
+    /// did not stand up — three things a caller does different things about.
+    Connect(ConnectError),
     /// The call did not answer inside the deadline this handle applies.
     ///
     /// **Only [`Sdk::redeem`] produces this today**, because its deadline is the
@@ -891,6 +970,7 @@ impl SdkError {
     pub fn outcome(&self) -> Outcome {
         match self {
             SdkError::Token(error) => error.outcome(),
+            SdkError::Connect(error) => error.outcome(),
             SdkError::Proxy { source, reading } => Outcome::of_proxy(source, reading),
             // **With the membership sentence, when there is one.** Identity
             // tells an expired guest membership from a revoked one and from a
@@ -949,10 +1029,17 @@ impl From<TokenError> for SdkError {
     }
 }
 
+impl From<ConnectError> for SdkError {
+    fn from(error: ConnectError) -> Self {
+        SdkError::Connect(error)
+    }
+}
+
 impl fmt::Display for SdkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SdkError::Token(error) => write!(f, "{error}"),
+            SdkError::Connect(error) => write!(f, "{error}"),
             SdkError::Proxy { source, .. } => write!(f, "{source}"),
             SdkError::Identity { source, .. } => write!(f, "{source}"),
             // **The reason is printed here or nowhere.** This arm has no
@@ -999,6 +1086,7 @@ impl std::error::Error for SdkError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             SdkError::Token(error) => error.source(),
+            SdkError::Connect(error) => error.source(),
             SdkError::Proxy { source, .. } => source.source(),
             SdkError::Identity { source, .. } => source.source(),
             // **Nothing typed underneath.** The credential arm's reason is
@@ -1365,6 +1453,129 @@ impl EnrollmentKeys<'_> {
         isekai_p2p::enrollment::revoke(&self.0.identity(), &token, key_id)
             .await
             .map_err(|e| SdkError::identity(e, &isekai_p2p::enrollment::reading::REVOKE))
+    }
+}
+
+/// A connect being set up (§3.5).
+///
+/// **The setters are the six variants' differences**, and nothing more: a
+/// caller that needs none of them writes `sdk.connect(peer).session().await?`.
+pub struct Connecting<'a> {
+    sdk: &'a Sdk,
+    listener_id: String,
+    candidates: Vec<Candidate>,
+    local_bind: SocketAddr,
+    options: RelayOptions,
+}
+
+impl Connecting<'_> {
+    /// Addresses the peer may reach this Endpoint on directly.
+    ///
+    /// Empty — the default — is relay-only: the session comes up over the relay
+    /// leg and a direct path is formed later if one validates.
+    pub fn candidates(mut self, candidates: Vec<Candidate>) -> Self {
+        self.candidates = candidates;
+        self
+    }
+
+    /// Where to open the relay connect leg from.
+    pub fn bind(mut self, local: SocketAddr) -> Self {
+        self.local_bind = local;
+        self
+    }
+
+    /// Open the leg on this msquic registration.
+    ///
+    /// **The one field an application usually needs**, and the reason it has a
+    /// setter of its own: binding lookup is per-registration, so a video
+    /// connection that has to share a binding with the leg must be on the same
+    /// one. Everything else about the leg is left as it was — in particular
+    /// `unconnected: true`, which migration depends on and which
+    /// `RelayOptions`' derived `Default` does *not* set. A caller that reached
+    /// for [`Connecting::relay_options`] with `..Default::default()` would
+    /// quietly lose migration; this is the path that cannot.
+    pub fn registration(mut self, registration: Arc<isekai_p2p::agent::Registration>) -> Self {
+        self.options.registration = Some(registration);
+        self
+    }
+
+    /// How the relay connect leg is opened.
+    ///
+    /// **Replaces the whole set**, including the `unconnected: true` this would
+    /// otherwise pass — and `RelayOptions`' derived `Default` leaves that
+    /// `false`, which makes migration impossible with nothing to see. Use
+    /// [`Connecting::registration`] for the usual case; reach for this only to
+    /// say something about the leg that has no setter of its own, and say
+    /// `unconnected` too.
+    pub fn relay_options(mut self, options: RelayOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Stand the session up.
+    ///
+    /// **On a Grant**, which is the standing authorization a pairing or a
+    /// redemption left behind; a hand-carried capability is
+    /// `InitiatorSession::connect_with_options`, which stays on
+    /// `isekai-p2p` because a capability is spent on one connect and is not
+    /// something this handle holds.
+    ///
+    /// **Bounded by [`Deadlines::connect`]**, the FFIs' measured sixty seconds
+    /// — nothing below has a request timeout, and the relay leg's readiness is
+    /// awaited without one (`bind.rs`), so a relay that accepts the stream and
+    /// never answers would otherwise hold this call open for as long as the
+    /// process lives.
+    ///
+    /// **Over the client this handle already holds**, so a connect opens
+    /// neither a second control-plane connection nor a second token. A `401` on
+    /// a cached token is retried once with a fresh one, for the reason every
+    /// other call on this handle does it: the caller cannot mint this handle's
+    /// token, so
+    /// reporting "get another credential" for one that is fine would be this
+    /// cache's bookkeeping leaking out as advice.
+    pub async fn session(self) -> Result<InitiatorSession, SdkError> {
+        let within = self.sdk.deadlines.connect;
+        isekai_p2p::with_deadline(within, self.standing_up())
+            .await
+            .unwrap_or_else(|isekai_p2p::Waited(waited)| Err(SdkError::Deadline { waited }))
+    }
+
+    /// [`Connecting::session`] without its deadline.
+    async fn standing_up(self) -> Result<InitiatorSession, SdkError> {
+        let (proxy, minted) = self.sdk.control(&reading::PEER_CONNECT).await?;
+        let error = match self.stand_up(&proxy).await {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
+        // The same two rules `Sdk::call` applies, against the same cache: a
+        // refused token is one this handle can replace, and a client whose
+        // request did not get out may be finished for good.
+        let worth_retrying = minted == Minted::No && connect_token_refused(&error);
+        self.sdk.forget_if_spent_by_connect(&error);
+        if !worth_retrying {
+            return Err(SdkError::Connect(error));
+        }
+        let (proxy, _) = self.sdk.control(&reading::PEER_CONNECT).await?;
+        self.stand_up(&proxy).await.map_err(|again| {
+            self.sdk.forget_if_spent_by_connect(&again);
+            SdkError::Connect(again)
+        })
+    }
+
+    /// One attempt, over a client the handle holds.
+    async fn stand_up(
+        &self,
+        proxy: &isekai_p2p::agent::ProxyClient<isekai_p2p::agent::MasqueH3Transport>,
+    ) -> Result<InitiatorSession, ConnectError> {
+        InitiatorSession::connect_with_grant_over(
+            self.sdk.config(),
+            proxy,
+            &self.listener_id,
+            &self.candidates,
+            self.local_bind,
+            self.options.clone(),
+        )
+        .await
     }
 }
 
@@ -1738,6 +1949,114 @@ mod tests {
         // Both still flatten to "no number" for a caller that ranks.
         assert_eq!(joined(&candidates, &samples)[0].rtt.millis(), None);
         assert_eq!(joined(&candidates, &[])[0].rtt, RelayRtt::NotMeasured);
+    }
+
+    /// **The defaults are the tested path's**, not invented here: loopback for
+    /// the leg (it goes to the relay through the MASQUE tunnel, which is the
+    /// bind `portal-core` uses), relay-only candidates, and
+    /// `unconnected: true` — the one `RelayOptions` field that migration
+    /// depends on, because the direct path is opened from this leg's binding.
+    #[test]
+    fn a_connect_starts_from_the_tested_defaults() {
+        let sdk = Sdk::open(config());
+        let connecting = sdk.connect("peer-listener-1");
+        assert_eq!(connecting.listener_id, "peer-listener-1");
+        assert!(connecting.candidates.is_empty(), "relay-only by default");
+        assert_eq!(connecting.local_bind, SocketAddr::from(([127, 0, 0, 1], 0)));
+        assert!(connecting.options.unconnected, "migration needs it");
+        assert!(connecting.options.registration.is_none());
+        assert!(connecting.options.datapath_hook.is_none());
+    }
+
+    /// And each setter replaces exactly its own value.
+    #[test]
+    fn each_connect_setter_changes_one_thing() {
+        let sdk = Sdk::open(config());
+        let bound: SocketAddr = "192.0.2.7:4000".parse().expect("an address");
+        let connecting = sdk
+            .connect("peer-listener-1")
+            .bind(bound)
+            .candidates(vec![Candidate {
+                r#type: CandidateType::Host,
+                address: "192.0.2.7".to_owned(),
+                port: 4000,
+            }]);
+        assert_eq!(connecting.local_bind, bound);
+        assert_eq!(connecting.candidates.len(), 1);
+        // Untouched by the two setters above.
+        assert!(connecting.options.unconnected);
+    }
+
+    /// **The connect deadline is applied.** `Deadlines::connect` documents
+    /// itself as "reaching a peer, from the first request to a path that
+    /// carries traffic" and carries the FFIs' measured sixty seconds; nothing
+    /// below has a request timeout and the relay leg's readiness is awaited
+    /// without one, so a field that was read by nothing would have been a
+    /// promise this crate did not keep.
+    #[tokio::test]
+    async fn a_connect_is_bounded_by_the_handles_deadline() {
+        let sdk =
+            Sdk::open(config()).with_deadlines(Deadlines::default().with_connect(Duration::ZERO));
+        // `InitiatorSession` is not `Debug`, so the success side is matched
+        // rather than unwrapped.
+        let error = match sdk.connect("peer-listener-1").session().await {
+            Err(error) => error,
+            Ok(_) => panic!("no answer can have arrived in no time"),
+        };
+        assert!(
+            matches!(error, SdkError::Deadline { .. }),
+            "the deadline arm, not {error:?}"
+        );
+    }
+
+    /// **Only the proxy's answer says anything about the cached client.** A
+    /// relay leg that did not come up was never shown the token, and an answer
+    /// with no relay edge came back over a client that worked — throwing the
+    /// tunnel away over either would rebuild it for nothing.
+    #[test]
+    fn only_a_proxy_refusal_counts_against_the_cached_client() {
+        assert!(connect_token_refused(&ConnectError::from(
+            ProxyError::Problem {
+                status: 401,
+                problem: None,
+                retry_after: None,
+            }
+        )));
+        assert!(!connect_token_refused(&ConnectError::from(
+            ProxyError::Problem {
+                status: 403,
+                problem: None,
+                retry_after: None,
+            }
+        )));
+        assert!(!connect_token_refused(&ConnectError::Malformed {
+            explain: "no relay info".to_owned(),
+        }));
+        assert!(!connect_token_refused(&ConnectError::Relay {
+            explain: "the leg did not come up".to_owned(),
+        }));
+    }
+
+    /// **A connect failure keeps its own reading.** The three things that can
+    /// go wrong — a refusal, an unusable answer, a relay leg that did not come
+    /// up — are three different things for a caller to do, and the facade
+    /// passes `ConnectError`'s verdict through rather than re-deciding it.
+    #[test]
+    fn a_connect_failure_reads_through_to_the_caller() {
+        let refused: SdkError = ConnectError::from(ProxyError::Problem {
+            status: 403,
+            problem: None,
+            retry_after: None,
+        })
+        .into();
+        assert!(matches!(refused.outcome(), Outcome::Refused { .. }));
+
+        let token: SdkError = ConnectError::Token(TokenError::Credential {
+            explain: "could not obtain a current Auth0 token",
+            source: anyhow::anyhow!("expired"),
+        })
+        .into();
+        assert!(matches!(token.outcome(), Outcome::Reauthenticate { .. }));
     }
 
     /// **The budget covers the read, not only the measuring.** The call that

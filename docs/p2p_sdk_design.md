@@ -1,10 +1,9 @@
 # SDK の設計 — 7 群から面を決める
 
-- status: 設計（§9 Q1 の答え）。**判断は 16 すべて決定済み**。
-  §7 段 1 / 2a / 2b / 2b′ / 2c / 3a / **3b（点検の要約）** 実装済み。
-  残りはポート面・FFI・通知、そして**セッションを要する面**
-  （`connect` / `listen` と、そこに付く `paths()` / `observed()`）
-- version: 0.18
+- status: 設計（§9 Q1 の答え）。**判断は 17 すべて決定済み**（D17 = A: 面は
+  セッションで止める）。§7 段 1 / 2a / 2b / 2b′ / 2c / 3a / 3b /
+  **4a（`connect`）** 実装済み。残りは `listen()`・FFI の載せ替え・通知
+- version: 0.20
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -934,6 +933,109 @@ D16 = A と矛盾しないのは、この数が**既に計測済みで下にあ�
 `RelayRtt`（`Measured` / `Unreachable` / `NotMeasured`）にし、順位付けだけを
 したい利用者には `millis()` を 1 本置いた（潰すのは**意図的に**できる）。
 
+### 3.16 D17 — ポート面は facade に載らない（段 4 で前提が崩れた）
+
+**§3.5 の前提は事実ではなかった。** 「FFI 2 本が収斂した 4 概念」の 3 つ目を
+「ローカルポートを得る」として、ポート面を facade に移す段を置いていたが、
+実装に入って 2 つ分かった:
+
+- `portal_core::client::forward` は **portal 自身のワイヤ protocol** を使う
+  （`crate::frame::{read_status, write_open, Open, Status}` —— QUIC ストリーム上で
+  サービス名を名乗る `Open`/`Status` ハンドシェイク）。
+- **カメラ側の FFI にポートの概念は無い**。`isekai-client-ffi` の面は
+  `connect` / `disconnect` / `path_status` / `migrate` / `pair_with_code` /
+  `list_cameras` で、`forward` も `frame` も持たない。camera は QUIC の
+  ストリームとデータグラムを直接使う。
+
+つまり **2 本はポート面で収斂していない**（3 つ目は portal が「ローカルポート」、
+camera が「映像セッション」）。ポート面を載せれば **SDK が portal の protocol を
+約束する**ことになる。
+
+| | 選択肢 | 得るもの | 失うもの |
+| --- | --- | --- | --- |
+| **A** | **セッションで止める**。protocol は各アプリに残す | 約束する面が所有するものの大きさに一致（D2 = B / D9 = A と同じ理屈）。2 本が**実際に**共有しているのはセッション | §3.5 の `forward_to` / `map` は降りない |
+| B | SDK が portal の framing を自分の protocol として採用 | 素案どおりの面 | SDK がワイヤ protocol を約束。camera は使わない protocol を抱える |
+| C | ポート面を別クレートに置く | 両方が所有分だけ約束 | クレートが増え、portal の入口が 2 つ |
+
+**決定 A。**
+
+**段 4a が実装したもの**: `sdk.connect(peer)` は 6 変種（`connect` /
+`_with_options` / `_with_token` / `_with_token_and_options` / `_with_grant` /
+`_with_grant_and_token`）を 1 つの builder に束ね、**ハンドルが既に持っている
+トークンを使う**（`ProxyClient::endpoint_token` から読む）ので connect が
+トークン発行を 1 往復増やさない。既定は**試されている経路のもの**（脚は
+loopback、候補は空＝リレーのみ、`unconnected: true` —— 移行が依存する唯一の
+`RelayOptions` フィールド）。返るのは `InitiatorSession` **そのもの**で、
+包まない（D9 = A。包めば同期を取り続ける 2 つ目の名前が増えるだけ）。
+
+**接続の失敗を型付きにした（`ConnectError`）。** `connect_over` の失敗点は
+`attach` の 1 つだけで、`attach` の失敗は 3 形 —— プロキシの答え（既に
+`ProxyError`）、relay info を持たない答え、立たなかったリレー脚。
+`Token` / `Proxy` / `Malformed` / `Relay` の 4 腕にし、読みは
+`ConnectError::outcome()`。壊れた呼び出し側は**ワークスペース全体で 1 箇所**
+（`camera-client` の match の腕）だった。
+
+**`Malformed` を `Relay` と分けた理由**: relay info の無い答えは「要求は
+成り立ったが答えが使えない」であって、再試行しても同じ allocator に当たる。
+refusal と読むと**持っているアクセスを諦める**ことになる。
+
+**読みで 1 つ自分の誤りを捕まえた**: `CONNECTING` の最初の版は
+`token_self_replacing: true` だった。このフラグは `401` と `403` の**両方**を
+待ちにするので（`outcome::read`）、更新されるトークンを言い訳にすると
+**断られた Grant も「後で来い」と読む**ことになる。false が正しい ——
+更新タスクはセッションが立ってから始まり、この呼び出しが提示するトークンは
+直前に発行したものである。読みは D15 どおり**ルートの隣**
+（`proxy::reading::PEER_CONNECT`）に置いた。
+
+**段 4a のレビューが正したもの（8 件）**:
+
+- **`Deadlines::connect` が誰にも読まれていなかった。** `redeem` は対応する数を
+  適用しているのに `session()` は適用せず、**計測済みの 60 秒を持つフィールドが
+  黙って無視**されていた。下に request timeout は無く、リレー脚の readiness は
+  無制限に待つ（`bind.rs` の `ready_rx.await`）ので、ストリームを受けて答えない
+  リレーに対して呼び出しがプロセスの寿命だけ開いたままになる。適用した
+  （D16 = A は「計測されていない数を発明しない」であって、計測済みの数を
+  捨てる話ではない）。
+- **connect 経路が `call` の規律を回避していた。** 401 の 1 回再試行と
+  キャッシュ無効化は `call` が持っているのに、`session()` は `control()` を
+  直接呼んで `Minted` を捨てていた —— ハンドルが取り直せるトークンについて
+  「資格情報を取り直せ」と答える形である。同じ 2 規則を connect にも適用した
+  （`forget_if_spent_by_connect` は**プロキシの腕だけ**を見る: リレー脚は
+  トークンを見せられていないし、使えない答えは通ったクライアントから来ている）。
+- **接続ごとに 2 本目の制御プレーン接続を開いていた。** `control()` が
+  キャッシュしたクライアントをトークンの読み取りにしか使わず、
+  `connect_with_grant_and_token` が内部で `MasqueH3Transport::connect` を
+  やり直していた。`connect_over` が private だったのが理由なので、
+  `InitiatorSession::connect_with_grant_over` を公開し、ハンドルの
+  クライアントをそのまま使う（PR 本文の「往復を増やさない」はトークンには
+  当たっていたが接続には当たっていなかった）。
+- **`relay_options` の落とし穴。** `RelayOptions` は `Default` を derive して
+  いて `unconnected: false` なので、`..Default::default()` で登録だけ渡すと
+  **移行が静かに不可能になる**（エラーは出ない）。アプリが実際に要るのは
+  registration なので、それだけの setter を足した。
+- **`Relay` 腕の読みが refusal も `Unreachable` にしている。** `open_connect_relay`
+  は `anyhow` を返すので、`relay-ticket-required`（`--relay-require-ticket` の
+  プロキシがチケット無しの脚を断る）、PoP 拒否、信用できない `masque_uri`、
+  ローカル bind 失敗が「届かなかった」と同じ形で来る。**`Malformed` を分けた
+  のと同じ理屈がここにも当たる**が、分けるには `open_connect_relay` を
+  型付きにする必要があり、それは独立した段である。doc に「この腕は区別できない
+  ので、`outcome()` で再試行を駆動する側は回数を縛る必要がある」と明記した。
+- **`#[error("{source}")]` ＋ `#[source]` は anyhow 下で 2 回出る**（#386 の罠）。
+  `transparent` にした。テストで 1 回だけ出ることを固定し、同時に
+  **`ProxyError::Transport` の原因は鎖から辿れない**（source として印されて
+  いない）ことも固定した —— 原因は `outcome()` 側にある。
+- **カメラ FFI の 1 箇所が鎖を落としていた**（`{e:#}` を型付きエラーに）。
+  camera-client の同型は直していたのに、こちらを見落としていた。
+- **存在しない slug を comment で名指ししていた**（`peer-listener-not-found`）。
+  この codebase が知っているのは `listener-not-found` で、それは public listener
+  のルートのもの。**別ルートのものを流用すると仮定するのは `gone_kinds` の doc が
+  戒めている推測**なので、名指しをやめた。
+
+**§3.6 の `paths()` / `observed()` について**: `observed()` に当たるものは
+セッションが既に持っている（`observed_address()`）。`paths()` は下に読み手が
+無いので、要るときに下から作る。どちらも**ハンドルではなくセッションのもの**
+（ハンドルは複数のセッションを持ち得る）で、§3.6 の素案はそこを取り違えていた。
+
 ## 4. 横断的な事項
 
 ### 4.1 エラー — 既決（Q2）
@@ -1063,6 +1165,7 @@ A。2 本は**別のアプリの都合**（frame sink があるかどうか、�
 
 | | 判断 | 選択肢 | 推奨 | 決まらないと止まるもの |
 | --- | --- | --- | --- | --- |
+| D17 | ポート面を facade に載せるか | セッションで止める / SDK が framing を採用 / 別クレート | **A** セッションで止める | facade は protocol を約束しない。`connect()` は `InitiatorSession` を返し、ポートは各アプリのもの |
 | D16 | 制御プレーン呼び出しの締め切り | 掛けない（利用者が包む）/ 3 つ目の既定値を足す / 呼び出しごとに引数 | **A** 掛けない | 面は締め切りを持たない。逃げ道（`tokio::time::timeout`）を文書化し、3 つ目を足す余地は `#[non_exhaustive]` が残す |
 
 **決定 A。** `Deadlines` の 2 つは「引き換え」と「接続」で、**どちらも計測された
@@ -1077,7 +1180,7 @@ A。2 本は**別のアプリの都合**（frame sink があるかどうか、�
 対して、包まなかった呼び出しは止まったままになる。それを面の既定で隠すのでは
 なく、呼び出し側が選ぶという決定である。
 
-これで §9 の 7 問には答えが付いている。本文書が出した判断は **16** で、
+これで §9 の 7 問には答えが付いている。本文書が出した判断は **17** で、
 **すべて決定済み**。
 
 Q5（通知）と Q7（FFI 統合）は §4.2 / §4.4 に答えがあり、`FrameSink` という先例が
@@ -1123,8 +1226,9 @@ Q5（通知）と Q7（FFI 統合）は §4.2 / §4.4 に答えがあり、`Fram
    測定結果。`paths()` / `observed()` は**セッションを要する**
    （`path_preference` の状態と `ObservedAddresses` は接続ごとのもの）ので、
    `connect()` / `listen()` と同時に出す。
-4. **ポート面**（§3.5 段 1）。FFI 2 本が持っている形を facade に移す段で、
-   ここから下は FFI に届く。
+4a. **セッション面（掛け側）**（実装済み）。`sdk.connect(peer)` の builder と
+   `session()`。**ポート面は出さない** —— D17 = A（下記 §3.16）。
+4b. **セッション面（受け側）** — `listen()`。
 5. **FFI 2 本を facade に載せ替える** + **D6 の 2 項目**を同時に出す（§3.5）。
    Kotlin / Swift に届く変更はこの 1 回にまとめる。
    **`portal-client-ffi` は自分のワークスペース**で、自分の tracked な

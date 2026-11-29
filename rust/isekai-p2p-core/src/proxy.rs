@@ -758,6 +758,25 @@ pub mod reading {
     /// otherwise.
     pub const KEY_REVOKE: Reading = PLAIN;
 
+    /// [`super::ProxyClient::peer_connect_measured`] and
+    /// [`super::ProxyClient::peer_connect_with_grant_measured`] —
+    /// `POST /v1/peer/connect`.
+    ///
+    /// **`token_self_replacing` stays false, and the first draft had it true.**
+    /// The flag covers `401` *and* `403` (see `outcome::read`), so turning it on
+    /// to excuse a token about to be renewed would also read a refused Grant as
+    /// "come back later" — and a caller would retry a settled refusal for as
+    /// long as it cared to. The renewal task starts only once a session exists;
+    /// the token this call presents was minted moments earlier, so nothing is
+    /// replacing it mid-call.
+    ///
+    /// The `404` is left plain. The slug for a listener that is not there has
+    /// not been observed on *this* route, and it is not invented here: the one
+    /// this codebase knows, `listener-not-found`, belongs to the
+    /// public-listener route, and assuming the connect route reuses it is the
+    /// guess [`Reading::gone_kinds`] warns against.
+    pub const PEER_CONNECT: Reading = PLAIN;
+
     /// [`super::ProxyClient::list_relays`] — `GET /v1/peer/relays`.
     ///
     /// **Its `None` is a success, not an absence.** A proxy that does not
