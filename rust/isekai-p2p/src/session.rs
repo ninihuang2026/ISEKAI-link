@@ -1,18 +1,25 @@
 //! Why a session did not come up (`docs/p2p_sdk_design.md` §7 stage 4).
 //!
-//! **The connect path funnels through one function.** `connect_over` has a
-//! single fallible call — `attach` — and `attach` has three ways to fail: the
-//! control plane refusing or not answering, an answer that carries no relay
-//! edge, and the relay leg not standing up. Three shapes, and two of them are
-//! already typed below; folding them into one `anyhow::Error` left every caller
-//! walking the chain, which is what D12 and D14 took out of the layers above.
+//! **Both sides stand a session up the same few ways.** The initiating path
+//! funnels through one function — `connect_over`'s only fallible call is
+//! `attach` — and `attach` fails three ways: the control plane refusing or not
+//! answering, an answer carrying no relay edge, and the relay leg not standing
+//! up. The listening path is the same list minus one: `create` can fail at the
+//! control plane, and `bind` at the relay leg — **`bind` still answers
+//! `anyhow::Result` today**, so `Relay` is reachable only from the initiating
+//! side until it is typed too. A reader matching on it to decide "retry the
+//! bind leg" would wait for something that cannot arrive.
+//!
+//! So one type covers both, and each arm says which path can produce it.
+//! Folding them into one `anyhow::Error` left every caller walking the chain,
+//! which is what D12 and D14 took out of the layers above.
 
-use isekai_p2p_core::outcome::Outcome;
+use isekai_p2p_core::outcome::{Outcome, Reading};
 use isekai_p2p_core::proxy::ProxyError;
 
 /// Why a session did not come up.
 ///
-/// **Read it with [`ConnectError::outcome`]** rather than by matching the arms:
+/// **Read it with [`SessionError::outcome`]** rather than by matching the arms:
 /// the arms say where it failed and the [`Outcome`] says what the caller can do
 /// — which for this call is the difference between "ask again", "ask somebody
 /// for access" and "this will not work from here".
@@ -22,7 +29,7 @@ use isekai_p2p_core::proxy::ProxyError;
 /// cause behind it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum ConnectError {
+pub enum SessionError {
     /// No Endpoint Token, so no connect was attempted.
     ///
     /// Only the entries that mint one can answer this; the ones that take a
@@ -32,19 +39,39 @@ pub enum ConnectError {
 
     /// The control plane refused the connect, or could not be reached.
     ///
-    /// **Transparent, like `Token`.** This arm adds no sentence of its own, so
-    /// it must not add a line to the chain either: `#[error("{source}")]` with
-    /// a `#[source]` beside it prints the same words twice under `anyhow` —
-    /// measured as `transport error: dialling: transport error: dialling`, the
-    /// hazard #386 named and `SdkError` documents.
-    #[error(transparent)]
+    /// **The proxy's words, printed once.** This arm adds no sentence of its
+    /// own, and it does not link `source` as a cause either: `ProxyError` links
+    /// none of its own — its `Transport` holds an `anyhow::Error` it does not
+    /// mark — so a chain through here would end at the same words it started
+    /// with, printed twice. That is the hazard #386 measured; `transparent`
+    /// cannot express it because this arm also carries its route's reading.
+    #[error("{answer}")]
     Proxy {
         /// What the proxy said.
-        #[from]
-        source: ProxyError,
+        ///
+        /// **Not called `source`, and that is load-bearing.** `thiserror`
+        /// takes a field of that name as the error's cause whatever the
+        /// `#[error(..)]` string says, so naming it `source` here linked a
+        /// chain through an arm that adds no words — and `anyhow` then printed
+        /// the same sentence twice (measured: `transport error: dialling:
+        /// connection refused` repeated). `ProxyError` links no cause of its
+        /// own, so there is nothing below to reach anyway.
+        answer: ProxyError,
+        /// How the route it came from reads its answers.
+        ///
+        /// **Carried rather than assumed.** Both paths end up here — a
+        /// connect's `peer_connect` and a listener's `create_peer_listener` —
+        /// and reading one under the other's `Reading` is wrong the moment
+        /// either gains a rule. They are both `PLAIN` today, which is exactly
+        /// when the mistake is free to make and invisible.
+        reading: &'static Reading,
     },
 
     /// The proxy answered, and the answer carried no relay edge.
+    ///
+    /// **Only the initiating path produces this**: a connect's answer names the
+    /// relay to dial, and a listener's `create` has nothing of the kind to
+    /// carry.
     ///
     /// **Not a refusal and not a network failure.** The request stood up and
     /// the answer did not: there is nothing to dial, so retrying reaches the
@@ -70,7 +97,7 @@ pub enum ConnectError {
     /// rejected, a `masque_uri` can fail `check_relay_uri`, and the local
     /// `UdpSocket::bind` can fail — and none of those is told apart from a
     /// relay that did not answer, because they all arrive as one
-    /// `anyhow::Error`. A caller driving retries off [`ConnectError::outcome`]
+    /// `anyhow::Error`. A caller driving retries off [`SessionError::outcome`]
     /// has to bound them rather than trust this arm to stop it. Typing
     /// `open_connect_relay` is what would fix it, and that is a stage of its
     /// own (`p2p_sdk_design.md` §3.16).
@@ -81,7 +108,7 @@ pub enum ConnectError {
     },
 }
 
-impl ConnectError {
+impl SessionError {
     /// What the caller can do about it.
     ///
     /// **The two that are not the proxy's answer are `Unreachable` and
@@ -92,14 +119,12 @@ impl ConnectError {
     /// refusal gives up on access it actually has.
     pub fn outcome(&self) -> Outcome {
         match self {
-            ConnectError::Token(error) => error.outcome(),
-            ConnectError::Proxy { source } => {
-                Outcome::of_proxy(source, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
-            }
-            ConnectError::Malformed { explain } => Outcome::Malformed {
+            SessionError::Token(error) => error.outcome(),
+            SessionError::Proxy { answer, reading } => Outcome::of_proxy(answer, reading),
+            SessionError::Malformed { explain } => Outcome::Malformed {
                 explain: explain.clone(),
             },
-            ConnectError::Relay { explain } => {
+            SessionError::Relay { explain } => {
                 Outcome::Unreachable(isekai_p2p_core::outcome::Unreachable::Transport {
                     explain: explain.clone(),
                 })
@@ -109,7 +134,7 @@ impl ConnectError {
 
     /// The relay leg's failure, with its chain formatted in.
     pub(crate) fn relay(attempt: &str, error: anyhow::Error) -> Self {
-        ConnectError::Relay {
+        SessionError::Relay {
             explain: format!("{attempt}: {error:#}"),
         }
     }
@@ -117,16 +142,30 @@ impl ConnectError {
     /// A control-plane transport that would not even build.
     ///
     /// `ProxyError::Transport` is the honest arm: what failed is reaching the
-    /// proxy, and every reading reports that as a wait.
-    pub(crate) fn proxy_transport(error: anyhow::Error) -> Self {
-        ConnectError::Proxy {
-            source: ProxyError::Transport(error),
+    /// proxy, and every reading reports that as a wait — so the `Reading` here
+    /// is the one the caller was heading for, and nothing turns on it.
+    ///
+    /// **The chain is flattened into the message on purpose.**
+    /// `ProxyError::Transport` holds its `anyhow::Error` without marking it a
+    /// source and its `Display` prints one line of it, so a caller that prints
+    /// this — `camera-core::server` and `portal-core::session` both do, with
+    /// `{:#}` — would otherwise get `transport error: invalid proxy target URI`
+    /// where it used to get the `relative URL without a base` behind it.
+    pub(crate) fn proxy_transport(error: anyhow::Error, reading: &'static Reading) -> Self {
+        SessionError::Proxy {
+            answer: ProxyError::Transport(anyhow::anyhow!("{error:#}")),
+            reading,
         }
+    }
+
+    /// The proxy's own answer, read the way its route is read.
+    pub(crate) fn proxy(answer: ProxyError, reading: &'static Reading) -> Self {
+        SessionError::Proxy { answer, reading }
     }
 
     /// An answer this call cannot use.
     pub(crate) fn malformed(explain: impl Into<String>) -> Self {
-        ConnectError::Malformed {
+        SessionError::Malformed {
             explain: explain.into(),
         }
     }
@@ -136,12 +175,15 @@ impl ConnectError {
 mod tests {
     use super::*;
 
-    fn refused(status: u16) -> ProxyError {
-        ProxyError::Problem {
-            status,
-            problem: None,
-            retry_after: None,
-        }
+    fn refused(status: u16) -> SessionError {
+        SessionError::proxy(
+            ProxyError::Problem {
+                status,
+                problem: None,
+                retry_after: None,
+            },
+            &isekai_p2p_core::proxy::reading::PEER_CONNECT,
+        )
     }
 
     /// **Neither status is a wait on this route**, which is what
@@ -152,13 +194,10 @@ mod tests {
     #[test]
     fn a_refusal_here_is_not_a_wait_for_a_token_nobody_is_replacing() {
         assert!(matches!(
-            ConnectError::from(refused(401)).outcome(),
+            refused(401).outcome(),
             Outcome::Reauthenticate { .. }
         ));
-        assert!(matches!(
-            ConnectError::from(refused(403)).outcome(),
-            Outcome::Refused { .. }
-        ));
+        assert!(matches!(refused(403).outcome(), Outcome::Refused { .. }));
     }
 
     /// **An answer with no relay edge is neither.** The request stood up, so
@@ -166,7 +205,7 @@ mod tests {
     /// same allocator.
     #[test]
     fn an_answer_without_a_relay_is_malformed() {
-        let error = ConnectError::Malformed {
+        let error = SessionError::Malformed {
             explain: "connect response has no relay info".to_owned(),
         };
         assert!(
@@ -181,9 +220,10 @@ mod tests {
     /// `#[source]` beside it does, and which #386 measured.
     #[test]
     fn a_proxy_failure_is_reported_once() {
-        let error = ConnectError::from(ProxyError::Transport(
+        let error = SessionError::proxy_transport(
             anyhow::anyhow!("connection refused").context("dialling"),
-        ));
+            &isekai_p2p_core::proxy::reading::PEER_CONNECT,
+        );
         let outcome = error.outcome();
         let reported = format!("{:#}", anyhow::Error::from(error));
         assert_eq!(reported.matches("dialling").count(), 1, "{reported}");
@@ -204,7 +244,7 @@ mod tests {
     /// A relay leg that did not come up is the network, and carries its chain.
     #[test]
     fn a_relay_that_did_not_stand_up_is_unreachable_with_its_cause() {
-        let error = ConnectError::relay(
+        let error = SessionError::relay(
             "open the connect leg",
             anyhow::anyhow!("connection refused").context("dialling the relay"),
         );
