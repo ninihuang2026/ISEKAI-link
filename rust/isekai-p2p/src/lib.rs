@@ -49,11 +49,35 @@ pub use config::{
 // **The failure of the first call every session makes**, so it is nameable
 // beside the call itself rather than two modules down.
 pub use token::TokenError;
+
+/// Give one call a deadline.
+///
+/// **Here rather than in the caller** when the caller is `isekai-sdk`: the
+/// facade declares no runtime of its own (`tokio` is one of its
+/// dev-dependencies and nothing more), and a deadline is the one thing it
+/// cannot express without one. This crate already depends on `tokio`, so
+/// lending the timeout costs nothing and keeps that property true.
+///
+/// The error carries how long was waited, which is what
+/// [`Unreachable::Deadline`](isekai_p2p_core::outcome::Unreachable::Deadline)
+/// is for — this is its first producer.
+pub async fn with_deadline<F>(within: std::time::Duration, call: F) -> Result<F::Output, Waited>
+where
+    F: std::future::Future,
+{
+    tokio::time::timeout(within, call)
+        .await
+        .map_err(|_| Waited(within))
+}
+
+/// How long a call was given before it was given up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waited(pub std::time::Duration);
 // **A field of `P2pConfig` has to be nameable.** `portal-client` depends on
 // this crate alone, so without the re-export agent mode could only ever write
 // `Default::default()` -- the ceiling, which is the thing it exists to avoid.
-pub use isekai_p2p_core::identity::Narrowing;
 pub use initiator::{InitiatorSession, PeerDirectory, RelayLegWatch};
+pub use isekai_p2p_core::identity::Narrowing;
 pub use listener::{
     AcceptPolicy, LegDirectory, ListenerSession, SignalingEvent, SignalingState,
     MAX_CONCURRENT_PEERS,
@@ -100,9 +124,7 @@ pub mod agent {
     pub use isekai_p2p_core::identity::{
         Membership, PolicyConstraints, PolicyEvent, PolicySnapshot,
     };
-    pub use isekai_p2p_core::observed::{
-        ObservedAddress, ObservedAddressWatch, ObservedAddresses,
-    };
+    pub use isekai_p2p_core::observed::{ObservedAddress, ObservedAddressWatch, ObservedAddresses};
     // **The reading, not a replacement for `ProxyError`.** Both go out: an
     // `Outcome` says what a caller can do, and the error it was read from is
     // what `explain` came from and what the in-crate classifiers still need
@@ -110,6 +132,7 @@ pub mod agent {
     pub use isekai_p2p_core::outcome::{Missing, Outcome, Reading, Unreachable};
     pub use isekai_p2p_core::proxy::{
         bound_to, pairing_code_from_input, pairing_code_in_uri, pairing_uri, proxy_authority,
+        ticket_is_for,
         redact_secrets, secret_prefix, ticket_from_transfer, ticket_transfer, BindingView, Bound,
         Candidate, CandidateType, Capability, CertBundle, ConnectionStateFilter, Grant,
         ListenerConnections, ListenerEvent, Made, PairingCode, PeerConnection, ProvisioningBinding,
@@ -132,6 +155,10 @@ pub mod agent {
         Problem, ProxyClient, ProxyError,
     };
     pub use isekai_p2p_core::proxy::{RelayCandidate, RelayRttSample};
+    // The audience a `binding` assertion is minted for when the proxy is what
+    // checks it. Out here because `portal-core` and `portal-client` both mint
+    // one and neither depends on `isekai-p2p-core`.
+    pub use isekai_p2p_core::proxy::PROXY_AUDIENCE;
     // **The readings live beside their routes** (`p2p_sdk_design.md` D15), so
     // the facade that groups those routes adds no semantics of its own -- and
     // every other caller reads a `409` the same way, which is what
