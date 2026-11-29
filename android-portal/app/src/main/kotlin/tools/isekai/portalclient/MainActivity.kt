@@ -36,6 +36,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
+import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalSession
 import uniffi.portal_client_ffi.SessionObserver
 import uniffi.portal_client_ffi.SessionState
@@ -83,14 +84,40 @@ private enum class Backend(val label: String, val service: String, val model: St
 }
 
 /**
- * One state transition from a session, and which connect attempt it came from.
+ * Something a session said, and which connect attempt it came from.
  *
  * **The id is not decoration.** A callback belongs to the attempt that
  * installed it, and attempts overlap: a redial can be in flight while the
  * session it is replacing is still reporting. Without the id, an `ENDED` from
- * the old one would clear the new one.
+ * the old one would clear the new one -- and a route from the old one would
+ * describe the new one's.
  */
-private data class SessionEvent(val attempt: Long, val state: SessionState, val detail: String)
+private sealed interface SessionNews {
+    val attempt: Long
+
+    data class State(
+        override val attempt: Long,
+        val state: SessionState,
+        val detail: String,
+    ) : SessionNews
+
+    data class Route(override val attempt: Long, val status: PathStatus) : SessionNews
+
+    data class Rtt(override val attempt: Long, val millis: Double) : SessionNews
+}
+
+/** "relay" or "direct", and the round trip once there is one. */
+private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
+    val where = when {
+        route == null -> return null
+        route.onRelay -> if (route.relay == null) "no route" else "relay"
+        else -> "direct"
+    }
+    // **Said even without a number.** The route is the part a person can act
+    // on (a direct path means the relay is out of the way); the round trip is
+    // sampled every few seconds, so it arrives after the route does.
+    return if (rttMs == null) where else "$where -- ${rttMs.toInt()} ms"
+}
 
 /**
  * The least time to wait before redialing a session that barely lived.
@@ -300,7 +327,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
      * `isClosed()` poll -- which could only say *that* a session ended,
      * never which way.
      */
-    val sessionEvents = remember { Channel<SessionEvent>(Channel.UNLIMITED) }
+    val sessionEvents = remember { Channel<SessionNews>(Channel.UNLIMITED) }
     /** Numbers the connect attempts, so an event can name the one it is from. */
     val attempts = remember { java.util.concurrent.atomic.AtomicLong(0) }
     /** The attempt whose session is the one on screen. */
@@ -313,6 +340,22 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
      * before trying again.
      */
     var flapped by remember { mutableStateOf(false) }
+    /** Which paths the live session has, and the round trip of the one in use. */
+    var route by remember { mutableStateOf<PathStatus?>(null) }
+    var rttMs by remember { mutableStateOf<Double?>(null) }
+    /**
+     * Which attempt `route`/`rttMs` describe.
+     *
+     * **Held rather than filtered, because the first route can arrive too
+     * early.** The loop that publishes it starts as soon as the forward is
+     * bound, which is *inside* the `portalConnect` call -- so the collector
+     * can see it before `connectSession` resumes and sets `liveAttempt`.
+     * Dropping it there would be permanent: `on_path` is only called on a
+     * change, so a session that connects over the relay and never gets a
+     * direct path has exactly one route to report in its whole life. Kept
+     * with its attempt id and shown once that attempt is the live one.
+     */
+    var newsAttempt by remember { mutableStateOf(0L) }
     /**
      * The last attempt reported ended, whether or not its session was adopted
      * by then.
@@ -423,7 +466,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     // core.
                     observer = object : SessionObserver {
                         override fun onState(state: SessionState, detail: String) {
-                            sessionEvents.trySend(SessionEvent(attempt, state, detail))
+                            sessionEvents.trySend(SessionNews.State(attempt, state, detail))
+                        }
+
+                        override fun onPath(status: PathStatus) {
+                            sessionEvents.trySend(SessionNews.Route(attempt, status))
+                        }
+
+                        override fun onRtt(rttMs: Double) {
+                            sessionEvents.trySend(SessionNews.Rtt(attempt, rttMs))
                         }
                     },
                 )
@@ -637,8 +688,32 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // not polled: `LaunchedEffect(Unit)` because the channel outlives any one
     // session, and the attempt id is what tells them apart.
     LaunchedEffect(Unit) {
-        for (event in sessionEvents) {
-            // `ENDED` is the only one this app has nothing else to learn it
+        for (news in sessionEvents) {
+            // The route and the numbers are only about the session on screen.
+            // An attempt that was never adopted, or one already replaced, has
+            // nothing to describe.
+            // **Kept against the attempt, not matched against the live one.**
+            // See `newsAttempt`: the first route can arrive before the session
+            // it describes has been adopted, and there may never be a second.
+            // Anything from an attempt already superseded is dropped.
+            if (news is SessionNews.Route) {
+                if (news.attempt >= newsAttempt) {
+                    if (news.attempt != newsAttempt) rttMs = null
+                    newsAttempt = news.attempt
+                    route = news.status
+                }
+                continue
+            }
+            if (news is SessionNews.Rtt) {
+                if (news.attempt >= newsAttempt) {
+                    if (news.attempt != newsAttempt) route = null
+                    newsAttempt = news.attempt
+                    rttMs = news.millis
+                }
+                continue
+            }
+            val event = news as SessionNews.State
+            // `ENDED` is the only state this app has nothing else to learn it
             // from. `CONNECTING` and `FORWARDING` happen inside the
             // `portalConnect` call it is blocked on, and `CLOSED` is the
             // answer to Disconnect, which it asked for -- a UI that wanted a
@@ -954,6 +1029,22 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+
+        // **Only while the session it describes is the live one.** A route
+        // with no session is either stale or about to be, and a line that
+        // lingers after the tunnel is gone is worse than no line -- while a
+        // route that arrived before its session was adopted is the only one
+        // there will be, so it is held until this is true rather than
+        // dropped.
+        routeLine(route, rttMs)
+            ?.takeIf { session != null && newsAttempt == liveAttempt }
+            ?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
     }
 }
 
