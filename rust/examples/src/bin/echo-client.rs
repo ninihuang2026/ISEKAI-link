@@ -23,11 +23,14 @@
 //!
 //! cargo run -p isekai-examples --bin echo-client -- \
 //!     --auth0-tokens portal-client-auth0.json --key echo-client.pem --register \
-//!     --listener lsn_… --pair ABCD-1234
+//!     --pair ABCD-1234
 //! ```
 //!
 //! `--pair` is needed once: it redeems the code the server printed and leaves a
-//! standing Grant. After that, `--listener` alone is enough.
+//! standing Grant. After that nothing else is needed -- **not even
+//! `--listener`**: `sdk.listeners().reachable()` answers what this Endpoint may
+//! connect to, and the newest answer is taken, which is the one the last run of
+//! the server registered. Pass `--listener` to insist on another.
 //!
 //! ```sh
 //! $ echo hello | cargo run -p isekai-examples --bin echo-client -- …
@@ -37,7 +40,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use isekai_examples::{sign_in, Common, Failed, MAX_LINE};
+use isekai_examples::{leave, sign_in, Common, Failed, MAX_LINE};
 use isekai_sdk::{InitiatorSession, Redeemed, Sdk};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::net::UdpSocket;
@@ -72,16 +75,34 @@ struct Args {
     /// register the Endpoint before issuing a token (first run with a new key)
     #[argh(switch)]
     register: bool,
-    /// the listener to reach, as echo-server printed it
+    /// the listener to reach (`pl_…`). Omitted, the newest reachable one
     #[argh(option)]
-    listener: String,
+    listener: Option<String>,
     /// a pairing code from the server, to be let in (needed once)
     #[argh(option)]
     pair: Option<String>,
 }
 
+/// **Leaves through `leave`, and never returns normally.** Returning from
+/// `main` drops the runtime and with it msquic's registration, whose close
+/// blocks on any outstanding handle and aborts the process -- which is what
+/// Ctrl-C on this program did until it was given this shape. `isekai_examples::leave`
+/// has the whole of it.
 #[tokio::main]
-async fn main() -> Result<(), Failed> {
+async fn main() -> ! {
+    let code = match run().await {
+        Ok(()) => 0,
+        Err(e) => {
+            // Printed here, because `_exit` skips the report `main` would have
+            // made by returning the error.
+            eprintln!("Error: {e}");
+            1
+        }
+    };
+    leave(code).await
+}
+
+async fn run() -> Result<(), Failed> {
     let args: Args = argh::from_env();
     let common = Common {
         proxy_url: args.proxy_url,
@@ -109,7 +130,11 @@ async fn main() -> Result<(), Failed> {
         }
     }
 
-    let session = sdk.connect(&args.listener).session().await?;
+    let listener = match args.listener {
+        Some(id) => id,
+        None => the_newest_reachable(&sdk).await?,
+    };
+    let session = sdk.connect(&listener).session().await?;
     println!(
         "connected: {} (connection {})",
         session.local_addr(),
@@ -130,6 +155,69 @@ async fn main() -> Result<(), Failed> {
     outcome
 }
 
+/// Ask what this Endpoint may reach, and take the newest of the answers.
+///
+/// **A `Grant` does not name a listener.** It names the *Endpoint* it lets
+/// this one reach (`owner_endpoint`), and `connect` wants a listener id -- so
+/// pairing alone does not say where to connect. This is the route that does
+/// (spec §8.10), and for one revision the facade did not offer it: the
+/// surface was derived from `portal-client`, which takes `--listener` on its
+/// command line, so the question never came up.
+///
+/// **Several on one Endpoint is the ordinary case, not an error.** A listener
+/// is registered once and never refreshed (`create_peer_listener` is called
+/// at `ListenerSession::create` and nowhere else), and a session that goes
+/// away without closing leaves its registration behind until it expires -- so
+/// every server that was killed, crashed or slept leaves one, and they are
+/// indistinguishable by name. This refused to choose for one revision, which
+/// meant a person who had ever interrupted the server could not run the client
+/// at all.
+///
+/// So the newest is taken: with no `--ttl` anywhere in these examples every
+/// registration gets the proxy's default, which makes the **latest
+/// `expires_at` the most recently created** -- the one the last run of the
+/// server made. `--listener` is how to say otherwise, and the list is printed
+/// either way so that a wrong guess is visible rather than mysterious.
+async fn the_newest_reachable(sdk: &Sdk) -> Result<String, Failed> {
+    let reachable = sdk.listeners().reachable().await?;
+    // **Not a failure of authorization.** The grants this Endpoint holds point
+    // at Endpoints that have nothing listening at the moment -- start the
+    // server and ask again, rather than pairing again.
+    if reachable.is_empty() {
+        return Err("nothing is reachable yet. Is echo-server running?".into());
+    }
+    // Lexicographic, which is ordering by time for this field: one source,
+    // one format, RFC 3339 in UTC. A tie is two registrations of the same
+    // second, where either answer is as good as the other.
+    let newest = reachable
+        .iter()
+        .max_by_key(|listener| listener.expires_at.as_str())
+        .expect("not empty");
+    if reachable.len() > 1 {
+        println!("{} listeners are reachable:", reachable.len());
+        for listener in &reachable {
+            println!(
+                "  {} {}  on {}  (until {})",
+                if listener.listener_id == newest.listener_id {
+                    "→"
+                } else {
+                    " "
+                },
+                listener.listener_id,
+                listener.owner_endpoint,
+                listener.expires_at,
+            );
+        }
+        println!("taking the newest; --listener overrides, and the rest lapse on their own");
+    } else {
+        println!(
+            "reaching {} on {} (the only one reachable)",
+            newest.listener_id, newest.owner_endpoint,
+        );
+    }
+    Ok(newest.listener_id.clone())
+}
+
 /// Send each line and print the answer, until stdin ends.
 async fn echo_lines(session: &InitiatorSession, socket: &UdpSocket) -> Result<(), Failed> {
     // The session can end under this loop -- a revoked Grant, a relay leg that
@@ -137,10 +225,11 @@ async fn echo_lines(session: &InitiatorSession, socket: &UdpSocket) -> Result<()
     // token says so; waiting on it beside the read is the difference between
     // "this line was lost" and "stop asking".
     //
-    // **Reached by method and never named.** `ended()` answers a
-    // `tokio_util::sync::CancellationToken`, which the facade does not
-    // re-export -- so a caller depending on `isekai-sdk` alone can await it,
-    // as here, but cannot put it in a struct.
+    // **Awaited here, and nameable now.** `ended()` answers a
+    // `CancellationToken`, which the facade re-exports -- so a caller that
+    // holds one (a reconnect loop watching a session, say) can give it a type.
+    // This only awaits it, which never needed the name; `echo-server` is the
+    // half that holds one.
     let ended = session.ended();
 
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
