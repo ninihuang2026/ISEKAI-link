@@ -3,7 +3,7 @@
 - status: 設計（§9 Q1 の答え）。**判断は 18 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.29
+- version: 0.30
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1320,6 +1320,51 @@ protocol を含み得ない一覧」を**送る前に断る**検査を、2 つ�
 
 **`channel-masque` が `thiserror` を得たので FFI の tracked lock も作り直した**
 （`rust/Cargo.toml` が書いているとおり、0.7.0 がこれで壊れた）。
+
+### 3.23 facade だけでアプリを書いてみる（echo client / server）
+
+`rust/examples` に `echo-server` と `echo-client` を置いた。**`isekai-sdk`
+以外の Isekai 依存を持たない**（`cargo tree` が `isekai-sdk` + `tokio` +
+`argh` を出す）ことが、D2 = B の「アプリの依存は 1 本」の実証になる ——
+`isekai-sdk/examples/` に置くと、あのクレートの dev-dependencies が使えて
+しまうので**証明にならない**。これが置き場所を選んだ理由である。
+
+**形は facade の切り口そのまま。** `listen(forward_to)` は「どこへ届けるか」を
+取るので、サーバ側は**ただの UDP ソケット**を立てて `forward_to` に渡す。
+クライアント側は `InitiatorSession::local_addr()` に UDP を送る。D17 = A の
+とおり framing も信頼性も facade の外なので、**例が echo である理由**がそこに
+ある: 失われた datagram は誰も再送しないので、返事の待ちには締め切りが要る。
+
+**書いてみて面の穴が 2 つ出た。**
+
+1. **ペアした後「どの listener に繋ぐか」を facade から知る経路が無い。**
+   `Grant` が名乗るのは `owner_endpoint`（Endpoint）で、`connect` が要るのは
+   `listener_id` である。`ProxyClient::list_reachable_listeners`
+   （`GET /v1/peer/listeners`、spec §8.10）がその答えだが、facade は再輸出して
+   いない。**意図的な除外ではなく、面の入力の出自**である ——
+   `p2p_sdk_surface_from_portal.md` は portal の使用実績から 7 群を作っており、
+   portal-client は `--listener` を手で受け取る。カメラアプリは同等のことを
+   `camera-core` 経由でやっていて、facade を通っていない。例では「サーバが
+   印字し、人が渡す」形にした（カメラアプリが一覧を人に見せるのと同じ実質）。
+2. **`session.ended()` の型が名乗れない。** 返るのは
+   `tokio_util::sync::CancellationToken` で、facade は再輸出していない。
+   メソッド呼び出し（`ended().cancelled().await`）は依存 1 本でも書けるが、
+   **struct に持てない**。例ではその形で使い、コメントにそう書いた。
+3. **受け側のドライバが出ていない** —— これが一番重い。
+   `isekai_p2p::listener::run`（`camera-core` が使う正規のループ: 2 つの poll
+   間隔、reconcile、backoff、そして **`renew_connections`**）と
+   `ListenerCommand` はどちらも再輸出されていない。`ListenerSession` の
+   メソッドは出ているので**書けはする**が、アプリが組み立てを自前で持つ。
+   `run` の doc が `renew_connections` を「**served peer の lease が失効する
+   のを防ぐ唯一のもの**」と書いているのに、**この例の初版はそれを呼んで
+   いなかった** —— レビューの指摘（6）はその症状で、原因は「部品は出して
+   組み立ては出していない」ことである。例では renewal を自前で回し、
+   なぜそうせざるを得ないかをコメントに書いた。
+
+いずれも「出すか」は面の判断なので、ここでは**見つかった事実**として記録する。
+**3 が示しているのは、面の点検の仕方そのもの**でもある: 7 群は「どの関数が
+使われているか」から作られたが、抜けたのは関数ではなく**正しく使うための
+ループ**だった。
 
 ## 4. 横断的な事項
 
