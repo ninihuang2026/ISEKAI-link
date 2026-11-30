@@ -3,8 +3,8 @@
 - status: 設計（§9 Q1 の答え）。**判断は 20 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.34
-- 対象: `fac774a`（`main`, v0.10.2）
+- version: 0.35
+- 対象: `cbc6577`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
   - `docs/p2p_sdk_api_review.md` §9 — 決めるべき 7 問（Q1–Q7）
@@ -1546,6 +1546,60 @@ guard（`forget_if_spent` と `401` の 1 回再試行）を当てるために�
 
 **残っているのは `ListenerCommand` の返信チャネルだけ**（`oneshot::Sender<anyhow::Result<..>>`）。
 facade の表面にある最後の `anyhow` で、`listener` module の doc がそう書いている。
+
+### 3.28 返信チャネルの型付け —— 面の最後の 5 つはまだ残っている
+
+`ListenerCommand` の 5 つの返信チャネルが `SessionError` を運ぶ。
+
+**最初の草稿は「これで facade の面から `anyhow` が消えた」と書いた。嘘である。**
+`quic::{registration, bind, connect}`（§3.26 の持ち上げ）と
+`ListenerSession::{poll_signaling, subscribe}`（`run` の部品）が `anyhow::Result`
+を返したままで、これらを使うアプリの manifest には `anyhow` が残る。
+**rustdoc は `anyhow::Result<T>` を `Result<T>` と描画し**、crate 名をリンクの中
+だけに置く —— 生成した doc の宣言ブロックを「anyhow」で検索して 0 件だったのを
+根拠にしたのが誤りだった。レビューが 5 つを名指しして見つけた。
+
+**約束の弱い形が残っていた。** facade の `listener` module の doc はこう書いて
+いた —— 「`anyhow` は `ListenerCommand` の返信チャネルに現れるが、呼び出し側は
+名乗り返さなくてよい（`oneshot::channel()` は型を推論し、エラーは `Display` で
+読める）。だから依存 1 本の約束は保たれる。保たれないのは**このクレートの面が
+全部自前の型である**ことで、だから下の層でこれを型付けする価値がある」。その
+請求書を払った。
+
+**1 つの型で 5 つのコマンド。** どれもセッション上の制御プレーン呼び出しで、
+`SessionError::Proxy { answer, reading }` がそのまま当たる。型を新設せず
+`SessionError` を広げたのは、**チャネルから返信を読む呼び出し側が欲しいのは
+1 つの答え**だから。ある呼び出しでは起こり得ない腕が見えるのは、呼び出しごとで
+はなく型ごとのエラーの通常の代価である。
+
+**`Bind` 腕の反論が解けた。** そこには「型はこのチャネルで止まる —— 広げると
+『無関係な 2 つのうちどちらか』を言う型になる」と書いてあった。失敗源は 2 つ
+（接続を読む `ProxyError` と `bind` の `SessionError`）で、**形が違ったから**で
+ある。両方を `SessionError::Proxy` にすると形は 1 つになり、違いは `reading`
+だけになる —— それが reading を一緒に運ぶ理由そのものである。
+
+**読みを 3 つ足した**（`CAPABILITY_ISSUE` / `PAIRING_CREATE` / `CONNECTION_READ`）。
+前 2 つは `PLAIN` で、**それは決定である**: パスに listener id が載る `404` は
+リースの失効に*見える*が、その slug はこのルートで観測されていない。
+`PEER_CONNECT` が「知っている `listener-not-found` は public-listener ルートの
+もので、connect ルートが再利用していると仮定するのは `gone_kinds` が警告する
+推測だ」と書いている。同じ推測はしない。
+
+`CONNECTION_READ` も `PLAIN` である。**最初は `not_found: Vanished` にし、それは
+間違いだった**: `Outcome::Vanished` がこのルートの `404 connection-not-found` を
+名指ししているのは本当だが、status で読むと**本文の無い `404`**（中間装置のページ、
+base path の誤り、ルートを持たないプロキシ）も同じ答えになる —— `GRANT_REVOKE`
+が slug で読む理由としてまさにそれを挙げている。`proxy_url` を間違えたリスナーが
+全ての bind を「接続はもう無い」と報告し、`Outcome::Vanished` の契約に従う
+呼び出し側はそれを忘れていき、設定ミスを指すものは何も残らない。slug で読む
+手は `Reading` に無い（`gone_kinds` は `AlreadyGone` になる）ので、
+`vanished_kinds` を足すか `PLAIN` のままにするかで、**まだ誰も分岐していない
+1 ルートのために型を広げない**方を選んだ。テストは逆向きに固定している。
+
+**残っている `anyhow` はどこか。** facade の面に 5 つ（上記）。`isekai-p2p` の
+内部にも（`certificate_request`、`bundle`、`dev_cert` —— いずれも rcgen の失敗で、
+外部呼び出し側が 5〜8 ある）。**D15 = B の適用は完結していない** —— 完結したのは
+返信チャネルで、次は `quic` の 3 つと `poll_signaling` / `subscribe` である。
 
 ## 4. 横断的な事項
 

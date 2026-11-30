@@ -614,13 +614,23 @@ pub mod reading {
     //! different token; on these routes nothing is — whoever asks mints its own
     //! Endpoint Token and a refusal here is settled.
     //!
-    //! **Nine of the ten agree**, and the tenth is [`GRANT_REVOKE`], which
-    //! names the two slugs a missing grant arrives as. The nine are collections,
-    //! plain creates, or routes whose absence cannot be read by status anyway (see
-    //! [`KEY_REDEMPTIONS`] and [`TICKET_REVOKE`]); they are
-    //! written as one value named `PLAIN` so that sharing it is visible, and still
-    //! named one per route, so that the next route whose answers stop agreeing
-    //! moves on its own.
+    //! **Most agree, and the ones that do not are named rather than counted.**
+    //! This said "nine of the ten" and was written when there were ten; the
+    //! count was wrong for a long time and nothing could notice, so the
+    //! exceptions are listed instead -- a stale name is a broken link, where a
+    //! stale number is just prose:
+    //!
+    //! - [`GRANT_REVOKE`] names the two slugs a missing grant arrives as.
+    //! - [`CERTIFICATE_ISSUE`] names the one kind that is an order still
+    //!   running rather than a refusal.
+    //! - [`TICKET_REDEEM`] and [`KEY_REDEEM`] say which refusals leave the
+    //!   secret unspent.
+    //!
+    //! The rest are collections, plain creates, or routes whose absence cannot
+    //! be read by status anyway (see [`KEY_REDEMPTIONS`] and
+    //! [`TICKET_REVOKE`]); they are written as one value named `PLAIN` so that
+    //! sharing it is visible, and still named one per route, so that the next
+    //! route whose answers stop agreeing moves on its own.
     //!
     //! **Do not compare these by address.** Equal `const` values may share one
     //! static — measured: `std::ptr::eq(&reading::GRANT_CREATE,
@@ -776,6 +786,52 @@ pub mod reading {
     /// public-listener route, and assuming the connect route reuses it is the
     /// guess [`Reading::gone_kinds`] warns against.
     pub const PEER_CONNECT: Reading = PLAIN;
+
+    /// [`super::ProxyClient::issue_capability`] —
+    /// `POST /v1/peer-listeners/{listener_id}/capability`.
+    ///
+    /// **`PLAIN`, and the `404` is deliberately not read as the listener being
+    /// gone.** The listener id is in the path, so a `404` plausibly means its
+    /// lease lapsed -- but the slug for that has not been observed on this
+    /// route, and [`PEER_CONNECT`] already says what inventing one costs: the
+    /// `listener-not-found` this codebase knows "belongs to the public-listener
+    /// route, and assuming the connect route reuses it is the guess
+    /// [`Reading::gone_kinds`] warns against". Same guess, same answer.
+    pub const CAPABILITY_ISSUE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::create_pairing_code`] —
+    /// `POST /v1/peer/pairing-codes`.
+    ///
+    /// Nothing here can be already gone: it mints a code, and issuing one
+    /// replaces whatever this Endpoint had for the protocol rather than
+    /// conflicting with it.
+    pub const PAIRING_CREATE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::get_connection`] —
+    /// `GET /v1/peer/connections/{connection_id}`.
+    ///
+    /// **`PLAIN`, and a `404` is deliberately *not* read as the connection
+    /// having gone.** It is tempting: `ListenerCommand::Bind` reads the
+    /// connection before binding, under `Manual` the id crossed from somewhere
+    /// else, and by the time it arrives the initiator may well have given up --
+    /// so `Outcome::Vanished`, whose own documentation names this route's
+    /// `404 connection-not-found`, looks like the right answer.
+    ///
+    /// It is the wrong one by status, for the reason [`GRANT_REVOKE`] gives
+    /// about a path that carries a grant id: "a `404` whose body is not
+    /// problem+json -- an intermediary's page, a wrong base path, a proxy
+    /// without this route -- arrives with `problem: None`". A listener behind a
+    /// misconfigured `proxy_url` would report every bind as "the connection is
+    /// no longer there", and a caller following that arm's contract would
+    /// forget each one while the proxy works fine and nothing points at the
+    /// configuration.
+    ///
+    /// Reading it from the slug instead is what [`GRANT_REVOKE`] does, and
+    /// `Reading` cannot express it here: `gone_kinds` answers `AlreadyGone`,
+    /// which is "what was to be removed was already not there" and not this.
+    /// A `vanished_kinds` beside it would say exactly this, and is not added
+    /// for one route nothing branches on yet.
+    pub const CONNECTION_READ: Reading = PLAIN;
 
     /// [`super::ProxyClient::certificate_parameters`] —
     /// `GET /v1/peer/certificate/parameters`.
@@ -3080,6 +3136,47 @@ mod reading_tests {
             Outcome::of_proxy(error, reading),
             Outcome::AlreadyGone { .. }
         )
+    }
+
+    /// **A bodiless `404` on the connection route is not "the connection is
+    /// gone".** It is also what an intermediary's page, a wrong base path and a
+    /// proxy without the route answer -- the hazard [`reading::GRANT_REVOKE`]
+    /// above exists to avoid, which a reading by *status* walks straight into.
+    ///
+    /// Pinned because the first version of this reading did: it answered
+    /// `Vanished` for every `404`, and a listener behind a misconfigured
+    /// `proxy_url` would have reported each bind as a connection that had gone.
+    #[test]
+    fn a_bodiless_404_is_not_a_connection_that_vanished() {
+        for kind in [None, Some("not-found")] {
+            let outcome = Outcome::of_proxy(&refused(404, kind), &reading::CONNECTION_READ);
+            assert!(
+                !matches!(
+                    outcome,
+                    Outcome::Vanished { .. } | Outcome::AlreadyGone { .. }
+                ),
+                "a 404 this route cannot account for stays a failure: {kind:?} -> {outcome:?}",
+            );
+        }
+    }
+
+    /// The two new mint routes answer nothing special, and that is a decision
+    /// rather than a default: a `404` where the listener id is in the path
+    /// *looks* like the listener having lapsed, and the slug for that has not
+    /// been observed here. [`reading::PEER_CONNECT`] says what inventing one
+    /// costs.
+    #[test]
+    fn the_mint_routes_read_a_404_as_the_failure_it_is() {
+        for reading in [&reading::CAPABILITY_ISSUE, &reading::PAIRING_CREATE] {
+            let outcome = Outcome::of_proxy(&refused(404, Some("listener-not-found")), reading);
+            assert!(
+                !matches!(
+                    outcome,
+                    Outcome::AlreadyGone { .. } | Outcome::Vanished { .. }
+                ),
+                "not guessed: {outcome:?}",
+            );
+        }
     }
 
     /// **D5's answer, pinned.** Of the three revokes, the grant delete is the
