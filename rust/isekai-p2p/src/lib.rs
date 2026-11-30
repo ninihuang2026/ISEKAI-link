@@ -63,6 +63,11 @@ pub use tokio_util::sync::CancellationToken;
 // beside the call itself rather than two modules down.
 pub use session::{LegRefusal, SessionError};
 pub use token::TokenError;
+// **Not that**, which is why it is below the line above rather than inside it:
+// the certificate routes are a listener's step, their ordinary answer can be
+// `Ok(None)`, and a session that never asks for one never touches them. Out
+// here because `Sdk::certificate` answers with it.
+pub use endpoint_cert::CertificateError;
 
 /// Give one call a deadline.
 ///
