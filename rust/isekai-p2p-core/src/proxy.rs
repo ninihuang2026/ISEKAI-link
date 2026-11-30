@@ -1967,10 +1967,16 @@ pub struct PeerConnection {
     /// on (plan Q4).
     #[serde(default)]
     pub relay_family: Option<String>,
-    /// The loopback FQDN the initiator should dial for the video QUIC over the
-    /// relay, so it can validate the per-endpoint certificate the listener
-    /// downloaded. `None` when the proxy has relay certificates disabled — in
-    /// that case the initiator falls back to dialing `127.0.0.1` unvalidated.
+    /// **The listener Endpoint's** name — the loopback FQDN the proxy assigned
+    /// it — which the initiator dials its own QUIC at, so it can validate the
+    /// per-Endpoint certificate the listener downloaded. `None` when the proxy
+    /// has relay certificates disabled: the initiator then falls back to
+    /// dialing `127.0.0.1` unvalidated, with nothing to hold a name against.
+    ///
+    /// **The name is the protocol's, and dates from when the only initiator was
+    /// a camera viewer.** It is on the wire, so it stays here;
+    /// `InitiatorSession::peer_hostname` is what callers above read it through,
+    /// and nothing in this stack says "video" about it any more.
     #[serde(default)]
     pub video_host: Option<String>,
     /// The target's own statement about the key its certificate is for
