@@ -33,6 +33,22 @@
 //! The server has a fourth: it advertises where *its* leg is bound. One half
 //! alone leaves the session relayed with nothing in either log to say why.
 //!
+//! ## Run the two ends on different hosts
+//!
+//! **Two ends behind one NAT stay on the relay, and the same machine is the
+//! worst case of it.** Confirmed on hardware: one host, relay only; a separate
+//! server, `route: direct` on the first try. The candidate each end offers is
+//! the address the *relay* observes it at, which is only reachable from
+//! outside the NAT -- and a NAT that does not hairpin, which is most of them,
+//! drops a packet sent from inside to its own public address.
+//!
+//! Nothing here can fix that. `direct_path::add_candidates` already offers the
+//! host address as a second candidate for exactly this case, and msquic does
+//! not use it yet: both entries carry the same local address, and
+//! `QuicConnProcessAddAddress` reads only the first under a `TODO` of its own.
+//! The note there says the LAN case is not covered from this side today, which
+//! is what a same-host run of this example demonstrates.
+//!
 //! ## What this needed from below the facade
 //!
 //! Of those four, the facade offers one and a half: `Connecting::registration`
@@ -45,7 +61,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use isekai_examples::{
-    leave, newest_per_endpoint, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE, PROTOCOL,
+    leave, newest_per_endpoint, say_why, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE, PROTOCOL,
 };
 use isekai_p2p::agent::ObservedAddresses;
 use isekai_p2p::direct_path;
@@ -60,6 +76,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 /// would be the wrong trade: the echo works over the relay either way, so this
 /// gives up and carries on.
 const OBSERVED_WITHIN: Duration = Duration::from_secs(3);
+
+/// How long a session may stay on the relay before this says so.
+///
+/// Long enough for a probe to validate on a working network -- the spike's own
+/// cases settle in a second or two -- and short enough that somebody watching
+/// for `route: direct` is told rather than left waiting.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// How long to wait for an echo before saying so and reading the next line.
 ///
@@ -115,6 +138,8 @@ async fn main() -> ! {
 }
 
 async fn run() -> Result<(), Failed> {
+    // **First, so everything below can be asked why.** See `say_why`.
+    say_why();
     let args: Args = argh::from_env();
     let common = Common {
         proxy_url: args.proxy_url,
@@ -171,7 +196,23 @@ async fn run() -> Result<(), Failed> {
         println!("staying on the relay: no candidate is offered, so no direct path is probed");
         ObservedAddresses::default()
     } else {
-        observed(&session, &shutdown).await
+        let seen = observed(&session, &shutdown).await;
+        // **Said when it works, not only when it does not.** The first version
+        // printed a line for the empty answer and nothing for a good one, so a
+        // session that stayed relayed gave no clue whether this half had done
+        // its part.
+        if seen.is_empty() {
+            println!("no candidate to offer; this end cannot be punched to");
+        } else {
+            // **What the leg reports, which is not always what is offered.**
+            // `direct_path::prepare` takes `one_per_ip` and then drops every
+            // report not on an unconnected binding, so on a CLAT host this
+            // prints an address nothing was offered for -- which is why the
+            // mode is printed beside it rather than the word "offering" in
+            // front of it.
+            println!("the leg reports {}", describe(&seen));
+        }
+        seen
     };
 
     // A *name*, never an address: the per-Endpoint FQDN the peer's relay
@@ -234,7 +275,7 @@ async fn run() -> Result<(), Failed> {
             rtt: Some(rtt),
         },
     ));
-    tokio::spawn(say_the_route(routes_rx, rtt_rx));
+    tokio::spawn(say_the_route(routes_rx, rtt_rx, args.relay_only));
 
     println!("type a line; blank input ends it");
     let outcome = echo_lines(&conn).await;
@@ -267,6 +308,29 @@ async fn run() -> Result<(), Failed> {
     }
     session.close().await;
     outcome
+}
+
+/// Name what the leg reported, in the terms a direct path needs.
+///
+/// **The mode is the part worth printing.** `RelayOptions { unconnected: true }`
+/// is a request, and the connector answers it with an ordinary connected socket
+/// on a CLAT/464XLAT host, when nothing resolved could be bound, or when the
+/// QMUX fallback took over. Such a report is a true NAT mapping and still
+/// useless here -- `Binding::Unconnected` is the only mode a direct path can be
+/// opened from -- so a run that shows `relay-only (Connected(ClatStub))` has its
+/// answer, where the address alone would have looked perfectly healthy.
+fn describe(seen: &ObservedAddresses) -> String {
+    seen.iter()
+        .map(|address| {
+            let mode = if address.binding.is_unconnected() {
+                String::new()
+            } else {
+                format!(" -- relay-only, no shared binding ({:?})", address.binding)
+            };
+            format!("{} (from {}){mode}", address.observed, address.local)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Wait briefly for the relay leg's observed address.
@@ -307,22 +371,76 @@ async fn observed(session: &InitiatorSession, shutdown: &CancellationToken) -> O
 /// **Two watches, because they move at different rates.** The route changes
 /// when a path does; the round trip is sampled every few seconds, and printing
 /// a line for each would bury the one that matters.
+///
+/// **And it says so when nothing changes.** A session that stays on the relay
+/// is the interesting failure of this example, and the first version printed
+/// `route: relay` once and then nothing at all -- which reads the same as a
+/// program that has stopped. The reasons are in the log; this points at it,
+/// once, after [`PATIENCE`] -- and not at all when `--relay-only` asked for
+/// this outcome.
 async fn say_the_route(
     mut routes: tokio::sync::watch::Receiver<PathSnapshot>,
     rtt: tokio::sync::watch::Receiver<Option<Duration>>,
+    relay_only: bool,
 ) {
-    while routes.changed().await.is_ok() {
-        let snapshot = routes.borrow_and_update().clone();
-        let where_to = match snapshot.carrying {
-            // `None` is the relay carrying -- not "no route". A relay that has
-            // gone is `relay: None` as well, which is the one worth saying.
-            None if snapshot.relay.is_none() => "no route".to_owned(),
-            None => "relay".to_owned(),
-            Some((_, remote)) => format!("direct ({remote})"),
-        };
-        match *rtt.borrow() {
-            Some(round) => println!("route: {where_to} -- {} ms", round.as_millis()),
-            None => println!("route: {where_to}"),
+    // **One deadline, armed before the loop.** A `sleep` written in the
+    // `select!` arm is a fresh timer on every iteration, so it measured the
+    // time since the last route *change* rather than since the session began:
+    // a path that validated at 18s and was not moved onto -- the exact state
+    // this says something about -- rearmed it and pushed the line to 38s, where
+    // it would still have claimed 20s. A connection whose paths churn faster
+    // than that never reached it at all.
+    let patience = tokio::time::sleep(PATIENCE);
+    tokio::pin!(patience);
+    // **Already said, under `--relay-only`.** That run offered no candidate on
+    // purpose and printed so; telling it 20s later to suspect its NAT and move
+    // the server to another host would be advice about a choice it made.
+    let mut said = relay_only;
+    loop {
+        tokio::select! {
+            changed = routes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let snapshot = routes.borrow_and_update().clone();
+                let where_to = match snapshot.carrying {
+                    // `None` is the relay carrying -- not "no route". A relay
+                    // that has gone is `relay: None` as well, which is the one
+                    // worth saying.
+                    None if snapshot.relay.is_none() => "no route".to_owned(),
+                    None => "relay".to_owned(),
+                    Some((_, remote)) => {
+                        said = true;
+                        format!("direct ({remote})")
+                    }
+                };
+                // **The validated paths, not only the carrying one.** A direct
+                // path that formed and was not moved onto is the one state
+                // `carrying` cannot show, and it is a different fault from no
+                // direct path at all: one is the mover's, the other is a
+                // candidate that was never offered or never answered.
+                let waiting = match snapshot.direct.len() {
+                    0 => String::new(),
+                    n if snapshot.carrying.is_none() => {
+                        format!(" ({n} direct validated, none carrying)")
+                    }
+                    n if n > 1 => format!(" ({} more direct validated)", n - 1),
+                    _ => String::new(),
+                };
+                match *rtt.borrow() {
+                    Some(round) => {
+                        println!("route: {where_to}{waiting} -- {} ms", round.as_millis())
+                    }
+                    None => println!("route: {where_to}{waiting}"),
+                }
+            }
+            _ = &mut patience, if !said => {
+                println!(
+                    "still on the relay after {PATIENCE:?}. If both ends are behind one NAT -- the same machine above all -- that is the reason, and it cannot be fixed from here; run the server on another host. Otherwise both halves have to take part, and the log says which one is missing: on this end above, on the server in its own output.",
+                );
+                // Said once: a line a second would be the noise this is for.
+                said = true;
+            }
         }
     }
 }
