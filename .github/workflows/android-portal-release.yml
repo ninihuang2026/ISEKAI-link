@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/submodules
       - name: Prepare machine for seera-msquic
         run: scripts/prepare-machine.ps1 -Tls quictls -ForBuild
@@ -46,11 +46,25 @@ jobs:
         working-directory: submodules/msquic-async-rs/seera-msquic
       # Same cache, same key, as `android.yml`'s portal job.
       - name: Cache the Gradle distribution
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.gradle/wrapper/dists
           key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android-portal/gradle/wrapper/gradle-wrapper.properties') }}
-      - uses: actions/setup-java@v4
+      # **Restore-only, from the entry `android.yml` keeps warm.** A cold
+      # release build resolves every plugin and library from Maven Central,
+      # and the shared runner IPs get 429 Too Many Requests there (the first
+      # signed run, 2026-12-02, failed on exactly that). `android.yml` saves
+      # this entry from main on most pushes; a tag run can read main's caches,
+      # so it starts from that copy. Same key and restore-keys as there. Not
+      # saved from here: a release run should not replace the entry its
+      # everyday builds maintain.
+      - name: Restore the Gradle dependencies
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.gradle/caches/modules-2
+          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android-portal/*.gradle.kts', 'android-portal/**/*.gradle.kts', 'android/gradle.properties', 'android-portal/gradle.properties') }}
+          restore-keys: gradle-deps-${{ runner.os }}-
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -117,7 +131,7 @@ jobs:
           (cd dist && sha256sum "$name" > "$name.sha256")
           ls -l dist
           rm -f "$RUNNER_TEMP/portal.jks"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: steps.key.outputs.signed == 'true'
         with:
           name: portal-android
@@ -134,7 +148,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: portal-android
           path: dist
