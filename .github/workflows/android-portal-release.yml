@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/submodules
       - name: Prepare machine for seera-msquic
         run: scripts/prepare-machine.ps1 -Tls quictls -ForBuild
@@ -46,11 +46,28 @@ jobs:
         working-directory: submodules/msquic-async-rs/seera-msquic
       # Same cache, same key, as `android.yml`'s portal job.
       - name: Cache the Gradle distribution
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.gradle/wrapper/dists
           key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android-portal/gradle/wrapper/gradle-wrapper.properties') }}
-      - uses: actions/setup-java@v4
+      # **Restore-only, from the entry `android.yml` keeps warm.** A cold
+      # release build resolves every plugin and library from Maven Central,
+      # and the shared runner IPs get 429 Too Many Requests there (the first
+      # signed run, 2026-12-02, failed on exactly that). `android.yml` saves
+      # this entry from main when a push touches the paths it watches; a tag
+      # run can read main's caches, so it starts from that copy. Same key and
+      # restore-keys as there. Not saved from here: a tag run's cache is
+      # visible to that tag alone. It is a head start, not a guarantee: the
+      # entry is evicted after 7 days unused, and it holds what a debug build
+      # resolves, so release-only artifacts (lint) can still come from
+      # Central. The retry in Assemble is what covers those.
+      - name: Restore the Gradle dependencies
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.gradle/caches/modules-2
+          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android-portal/*.gradle.kts', 'android-portal/**/*.gradle.kts', 'android/gradle.properties', 'android-portal/gradle.properties') }}
+          restore-keys: gradle-deps-${{ runner.os }}-
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -99,7 +116,18 @@ jobs:
           set -euo pipefail
           version=()
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version=(-PportalVersion="$GITHUB_REF_NAME"); fi
-          ./gradlew --no-daemon "${version[@]}" assembleRelease
+          # Up to three tries, 1 then 2 minutes apart. Maven Central rate-limits
+          # the shared runner IPs (429 Too Many Requests), and a wait is what
+          # clears it: the 2026-12-02 failure passed on a plain rerun. A real
+          # compile error fails all three, at least 3 minutes later than it would.
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon "${version[@]}" assembleRelease; then exit 0; fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::assembleRelease failed (attempt $attempt); retrying in $((attempt * 60)) s"
+              sleep $((attempt * 60))
+            fi
+          done
+          exit 1
         working-directory: android-portal
 
       - name: Check and name the APK
@@ -116,8 +144,12 @@ jobs:
           mkdir -p dist && cp "$apk" "dist/$name"
           (cd dist && sha256sum "$name" > "$name.sha256")
           ls -l dist
-          rm -f "$RUNNER_TEMP/portal.jks"
-      - uses: actions/upload-artifact@v4
+      # Its own step so it runs when Assemble fails too: otherwise the decoded
+      # keystore stays on the runner for the rest of the job.
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/portal.jks"
+      - uses: actions/upload-artifact@v6
         if: steps.key.outputs.signed == 'true'
         with:
           name: portal-android
@@ -134,7 +166,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: portal-android
           path: dist
