@@ -1,17 +1,123 @@
 # isekai-sdk
 
-One dependency for an application that wants two of its own devices to talk to
-each other, wherever they are.
+Two of your own devices, talking to each other wherever they are.
+
+**Your application gets a local UDP address at each end and sends whatever it
+likes over it.** Who may talk to whom is decided before the traffic starts —
+pairing codes, tickets and grants you can revoke — by this crate and the
+control plane behind it, not by code you have to write. The path starts out
+relayed and moves onto a direct one between the two devices when one can be
+made, over standard QUIC.
+
+Rust, MIT, and one dependency: everything below this crate (`isekai-p2p`,
+`isekai-p2p-core`, the MASQUE transport, msquic) is reached through it.
+
+### Where it sits
+
+| | what it gives you | what you still write |
+| --- | --- | --- |
+| **isekai-sdk** | authorization *and* the path: who may connect, then a local address at each end | your own protocol over UDP |
+| `iroh`, `libp2p` | the path, addressed by key | who is allowed to connect, and the service that decides |
+| Tailscale `tsnet` | an address on a private network your process joins | the network is the unit, not the pair of devices |
+| `ngrok` and friends | a public ingress to one of your services | inbound only, and a third party terminates it |
+
+Reach for something else if you want a public URL for a web service, or a mesh
+for a fleet. Reach for this when two devices you own — a phone and a Jetson, a
+laptop and a node behind a NAT — have to reach each other, and you want to be
+able to say later that one of them no longer may.
+
+## Install
 
 ```toml
 [dependencies]
-isekai-sdk = { path = "../isekai-sdk" }   # or a git/registry reference
+isekai-sdk = "0.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
-`tokio` is yours either way — this crate brings no runtime of its own, and it is
-the only Isekai Link crate you depend on. Everything below it (`isekai-p2p`,
-`isekai-p2p-core`, the MASQUE transport, msquic) is reached through here.
+`tokio` is yours either way: this crate brings no runtime of its own.
+
+**The first build is slow, and that is msquic.** A dependency
+(`seera-msquic`) builds MsQuic and its TLS library from vendored sources with
+`cmake`, so you need, besides a Rust toolchain of **1.88 or newer**:
+
+| | |
+| --- | --- |
+| Linux, macOS | a C/C++ toolchain, `cmake`, and `perl` — the last one because quictls is built from source |
+| Windows | the "Desktop development with C++" workload of Visual Studio 2022 (TLS is schannel there, so no `perl`) |
+
+Nothing else: the native build runs from the crate's own sources, and no
+submodule or script of this repository is involved. Building *this repository*
+is a longer list — [`docs/Build.md`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/Build.md)
+has it.
+
+## Five minutes to an echo
+
+The deployment is public and free while the trial runs, and signing in needs one
+download rather than a checkout.
+
+### 1. Sign in
+
+`portal-client` ships as a binary on the
+[Releases page](https://github.com/seera-networks/ISEKAI-link/releases) —
+`portal-windows-latest.zip`, `portal-ubuntu-24.04.zip`, `portal-macos-15.zip`.
+Extract one and put its directory on your `PATH`. (Building it from this
+repository works too; `docs/Build.md` has that path.)
+
+```sh
+mkdir -p ~/.config/ISEKAI-portal
+portal-client --key ~/.config/ISEKAI-portal/portal-client.pem \
+    --login --accept-privacy-policy
+```
+
+It prints a URL. Open it in a browser:
+
+- **Enter Your Organization** → *Continue with personal account*. An
+  organization id is for a tenant; without one your Endpoints are filed to you
+  personally, which is what you want here.
+- **Welcome** → sign in, or **Sign up** if this is your first time. Accounts are
+  Auth0: an email address and password, a Google account or a GitHub account.
+
+`--accept-privacy-policy` is recorded, so it is asked once rather than on every
+run (and again if the policy changes); `--show-privacy-policy` prints it.
+
+That leaves two files beside each other: the key, and
+`portal-client-auth0.json` — **the token store this crate reads**.
+`portal-client --key … --whoami` prints the Endpoint ID it belongs to.
+
+### 2. Echo something
+
+The example pair lives in this repository, so this step is the one that wants a
+clone:
+
+```sh
+git clone https://github.com/seera-networks/ISEKAI-link.git
+cd ISEKAI-link
+
+# One terminal: serve an echo, and print a pairing code.
+cargo run -p isekai-examples --bin echo-server -- \
+    --auth0-tokens ~/.config/ISEKAI-portal/portal-client-auth0.json \
+    --key server.pem --register --pair
+
+# Another: redeem the code and type at it.
+cargo run -p isekai-examples --bin echo-client -- \
+    --auth0-tokens ~/.config/ISEKAI-portal/portal-client-auth0.json \
+    --key client.pem --register --pair <the code the server printed>
+```
+
+No submodule checkout is needed: everything the Rust build wants comes from
+crates.io, and `submodules/` is there for working on the forks.
+
+Both ends default to the public deployment —
+`https://identity.isekai.tools:9443` and `https://link.isekai.tools:6443` — so
+there is nothing to configure. `--register` is needed the first time each key is
+used, because `--key` generates a new Endpoint on the spot, and the two
+Endpoints here are deliberately not the one `portal-client` made.
+
+### 3. Or skip to your own program
+
+Nothing above is a prerequisite for using the crate: with the token store from
+step 1 in hand, `isekai-sdk = "0.1"` and the sections below are the whole of it.
+Who may connect is managed at <https://dashboard.isekai.tools/>.
 
 ## What it does, and where it stops
 
@@ -37,7 +143,8 @@ application.
 
 An `Sdk` handle is a configuration plus a cached control-plane client. The
 configuration names the two services, the credential, the protocol the two ends
-agree on, and this device's signing key.
+agree on, and this device's signing key. The two URLs below are the public
+deployment, which is what every binary in this repository defaults to.
 
 ```rust
 use std::path::Path;
@@ -55,8 +162,8 @@ let source = RefreshingAuth0Token::new(
 );
 
 let sdk = Sdk::open(P2pConfig {
-    identity_url: "https://identity.example".to_owned(),
-    proxy_url: "https://proxy.example".to_owned(),
+    identity_url: "https://identity.isekai.tools:9443".to_owned(),
+    proxy_url: "https://link.isekai.tools:6443".to_owned(),
     identity_http3: false,
     credential: Credential::auth0(
         Auth0TokenSource::auth0_token(source.as_ref()).await?,
@@ -379,3 +486,15 @@ itself through the log. A session that stays on the relay says why there.
   (`docs/p2p_sdk_design.md` §3.28).
 - No `1.0` is promised. The crate carries its own version precisely because the
   crates behind it do not promise semver, and the surface is not settled.
+- **Signing in goes through a separate tool.** `portal-client` writes the token
+  store this crate reads, and it is a binary from the
+  [Releases page](https://github.com/seera-networks/ISEKAI-link/releases) rather
+  than a crate — so getting a credential is a download and a browser once, not
+  `cargo add`. An unattended route exists in the shape of provisioning keys and
+  Enrollment Keys (`Sdk::redeem` answers `Redeemed::ProvisioningKey`); it is not
+  documented here yet.
+- **The shortest working program is nearer forty lines than twenty**, and all
+  of the length is sign-in: the credential, the key and the two URLs are
+  explicit on purpose, because each is a decision. A thin constructor over a
+  token store would cut it in half; whether the surface should grow one is an
+  open question rather than an oversight.
