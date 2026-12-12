@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::endpoint::{EndpointKey, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url};
+use crate::endpoint::{
+    EndpointKey, EndpointSigner, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url,
+};
 
 /// First line of the text a rotation statement signs.
 ///
@@ -126,12 +128,16 @@ impl Statement {
     ///
     /// `head_jkt` is the thumbprint of the key being replaced: the origin's at
     /// seq 1, the previous statement's `new_jwk` after that.
+    ///
+    /// `new` is any [`EndpointSigner`]: the EC origin at seq 1, the ML-DSA
+    /// key a rotation opened after that. The origin stays EC, since every
+    /// Endpoint registered so far has an EC first key.
     pub fn sign(
         endpoint_id: &str,
         seq: u64,
         head_jkt: &str,
         origin: Option<&EndpointKey>,
-        new: &EndpointKey,
+        new: &impl EndpointSigner,
         next: &[u8; 32],
     ) -> Self {
         assert_eq!(
@@ -347,8 +353,7 @@ impl KeyHistory {
     /// Verify `s` as the statement after the head, and make it the head.
     fn extend(&mut self, s: &Statement) -> Result<(), KeyLogError> {
         let seq = s.seq;
-        if s.new_jwk.get("d").is_some() || s.prev_jwk.as_ref().is_some_and(|k| k.get("d").is_some())
-        {
+        if carries_private_key(&s.new_jwk) || s.prev_jwk.as_ref().is_some_and(carries_private_key) {
             return Err(invalid(seq, "a jwk carries a private key"));
         }
         if URL_SAFE_NO_PAD.decode(&s.next_digest).map(|b| b.len()).ok() != Some(32) {
@@ -467,21 +472,32 @@ fn invalid(seq: u64, why: &str) -> KeyLogError {
     }
 }
 
+/// Whether `jwk` holds private key material: `d` for EC (RFC 7518 §6.2.2),
+/// `priv` for AKP (RFC 9964 -- for ML-DSA, the seed).
+///
+/// **Either member, whatever `kty` says.** A thumbprint ignores both, so a
+/// statement carrying one verifies like any other, and would be kept and
+/// served by every carrier and stored by every initiator.
+fn carries_private_key(jwk: &Value) -> bool {
+    jwk.get("d").is_some() || jwk.get("priv").is_some()
+}
+
 fn thumbprint_of(seq: u64, jwk: &Value) -> Result<[u8; 32], KeyLogError> {
     jwk_thumbprint(jwk).map_err(|e| invalid(seq, &format!("unusable key: {e}")))
 }
 
-/// Whether this build can check a signature by `jwk`: EC P-256 only, until
-/// ML-DSA (P6). Said apart from a bad signature so that the failure names the
-/// cause.
+/// Whether this build can check a signature by `jwk`: EC P-256, and AKP
+/// ML-DSA-65 (what a history rotates to). Said apart from a bad signature so
+/// that the failure names the cause.
 fn verifiable(seq: u64, jwk: &Value) -> Result<(), KeyLogError> {
-    if jwk.get("kty").and_then(Value::as_str) == Some("EC") {
-        Ok(())
-    } else {
-        Err(invalid(
+    let field = |k: &str| jwk.get(k).and_then(Value::as_str);
+    match (field("kty"), field("alg")) {
+        (Some("EC"), _) => Ok(()),
+        (Some("AKP"), Some(crate::ml_dsa::ML_DSA_65)) => Ok(()),
+        _ => Err(invalid(
             seq,
-            "a key type this build cannot verify yet (only EC P-256 is supported)",
-        ))
+            "a key type this build cannot verify (EC P-256 and ML-DSA-65 are supported)",
+        )),
     }
 }
 
@@ -718,10 +734,39 @@ mod tests {
         let _ = keys;
     }
 
-    /// Refused with its cause until this build verifies ML-DSA (P6), rather
+    /// An ML-DSA key's private part is `priv`, its seed; a statement whose
+    /// new key carries it verifies (the thumbprint ignores it) and is refused
+    /// all the same.
+    #[test]
+    fn an_ml_dsa_seed_is_never_taken_in() {
+        use crate::ml_dsa::MlDsaKey;
+        let origin = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let second = MlDsaKey::generate();
+        let third = MlDsaKey::generate();
+        let print = |key: &MlDsaKey| jwk_thumbprint(&key.public_jwk()).unwrap();
+        let s1 = Statement::sign(
+            &id,
+            1,
+            &origin.jkt(),
+            Some(&origin),
+            &origin,
+            &print(&second),
+        );
+        let mut s2 = Statement::sign(&id, 2, &origin.jkt(), None, &second, &print(&third));
+        s2.new_jwk["priv"] = URL_SAFE_NO_PAD.encode(second.seed()).into();
+        assert!(why(KeyHistory::new(&id).apply(&[s1.clone(), s2])).contains("private key"));
+
+        // On the origin, at seq 1, as well.
+        let mut s1 = s1;
+        s1.prev_jwk.as_mut().unwrap()["priv"] = "secret".into();
+        assert!(why(KeyHistory::new(&id).apply(&[s1])).contains("private key"));
+    }
+
+    /// A key type this build does not know is refused with its cause, rather
     /// than as a bad signature.
     #[test]
-    fn an_ml_dsa_key_is_refused_by_name() {
+    fn an_unknown_key_type_is_refused_by_name() {
         let origin = EndpointKey::generate();
         let id = origin.derive_endpoint_id();
         let next = EndpointKey::generate();
@@ -733,8 +778,45 @@ mod tests {
             &origin,
             &thumbprint(&next),
         );
-        s1.new_jwk = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"});
-        assert!(why(KeyHistory::new(&id).apply(&[s1])).contains("cannot verify yet"));
+        s1.new_jwk = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA"});
+        assert!(why(KeyHistory::new(&id).apply(&[s1])).contains("cannot verify"));
+    }
+
+    /// **The rotation P4c builds for**: seq 1 keeps the EC origin and commits
+    /// to an ML-DSA-65 key; seq 2 makes that key the head, signed by it alone,
+    /// and commits to the next ML-DSA-65 key.
+    #[test]
+    fn a_history_rotates_from_ec_to_ml_dsa() {
+        use crate::ml_dsa::MlDsaKey;
+        let origin = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let second = MlDsaKey::generate();
+        let third = MlDsaKey::generate();
+        let print = |key: &MlDsaKey| jwk_thumbprint(&key.public_jwk()).unwrap();
+        let s1 = Statement::sign(
+            &id,
+            1,
+            &origin.jkt(),
+            Some(&origin),
+            &origin,
+            &print(&second),
+        );
+        let s2 = Statement::sign(&id, 2, &origin.jkt(), None, &second, &print(&third));
+        assert!(s2.prev_jwk.is_none() && s2.prev_signature.is_none());
+        let history = KeyHistory::new(&id)
+            .apply(&[s1.clone(), s2.clone()])
+            .unwrap();
+        assert_eq!(history.head().seq, 2);
+        assert_eq!(history.head().jwk.as_ref(), Some(&second.public_jwk()));
+
+        // Signed by anything but the committed key, it is refused.
+        let impostor = MlDsaKey::generate();
+        let forged = Statement::sign(&id, 2, &origin.jkt(), None, &impostor, &print(&third));
+        assert!(why(KeyHistory::new(&id).apply(&[s1.clone(), forged])).contains("committed to"));
+        // And with its signature taken from another statement, it does not verify.
+        let mut swapped = s2.clone();
+        swapped.new_signature = second.sign_b64url(b"something else");
+        assert!(why(KeyHistory::new(&id).apply(&[s1, swapped])).contains("does not verify"));
     }
 
     /// The same statement from two carriers is the same statement, whatever
