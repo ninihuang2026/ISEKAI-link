@@ -1507,11 +1507,27 @@ private fun ChatBubble(who: String, text: String) {
             if (isError) {
                 Text(who, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             }
-            Text(
-                text.ifEmpty { "…" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-            )
+            if (isError || text.isEmpty()) {
+                Text(
+                    text.ifEmpty { "…" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
+            } else {
+                // Fenced code (```) shows as a code block; the rest as text.
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (part in splitReply(text)) {
+                        when (part) {
+                            is ReplyPart.Prose -> Text(
+                                part.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            is ReplyPart.Code -> CodeBlock(part.lang, part.code)
+                        }
+                    }
+                }
+            }
         }
         return
     }
