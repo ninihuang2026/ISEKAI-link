@@ -675,6 +675,45 @@ the same answer as a name that does not exist.
 Forwarded ports bind to loopback. `--bind 0.0.0.0` opens them to your network,
 which is a second door onto the server's services — do it deliberately.
 
+### The client's own key history
+
+The client's key has a history too, kept and rotated the same way as the
+server's ([Issue its key history, once](#issue-its-key-history-once) and
+[Rotate its key](#rotate-its-key)), with `portal-client` in place of
+`portal-server`:
+
+```sh
+portal-client --key-log init      # with the same --key as the client
+portal-client --key-log rotate
+```
+
+Nothing checks a client's key against its history yet: servers do not pin the
+clients that connect to them. **Issue it anyway**, now. Only what is signed
+from seq 1 on protects the key, so a server that starts pinning clients later
+can trust a history issued before that, and not one issued afterwards by
+whoever may have taken the key in between. Until it is issued, every run that
+connects says so.
+
+The differences from the server's:
+
+- **A run that connects is the "next start".** It carries a rotation on
+  before connecting: the first such run after `rotate` hands it over and
+  switches Identity to the new key, and one after the old key's tokens have
+  run out puts the new key in its place. A run that forwards (`--map`) also
+  hands the history to the proxy and to Identity, beside the connection.
+- **Stop the other runs on the same key first.** A run already going keeps
+  the key it started with, and once Identity has switched it cannot renew
+  its tokens with that key, so it stops working within the quarter of an
+  hour; start it again. Runs started together take the rotation one at a
+  time (a lock beside the key, `<key>.rotation.json.lock`).
+- **No certificate.** The proxy issues certificates only for a server's
+  listener, so the client's history goes to the proxy without a statement
+  about one.
+- **Not with `--agent`.** An agent run's key is made for one task and never
+  written, so it has no history, and `--key-log` refuses `--agent`.
+- `--key-log` runs on its own: it refuses what it would otherwise drop, such
+  as `--map` or `--pair`, by name.
+
 ---
 
 ## If the host has addresses that go nowhere useful
