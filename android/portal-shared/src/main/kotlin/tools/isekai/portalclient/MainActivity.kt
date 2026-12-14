@@ -1315,8 +1315,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            for ((who, text) in chatLog) {
-                ChatBubble(who, text)
+            for ((i, entry) in chatLog.withIndex()) {
+                // The last entry is still streaming while `busy`: no
+                // press-and-hold Copy on it until the reply is done.
+                ChatBubble(entry.first, entry.second, done = !(busy && i == chatLog.lastIndex))
             }
         }
 
@@ -1496,7 +1498,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
  * "error" label so it isn't told apart by colour alone.
  */
 @Composable
-private fun ChatBubble(who: String, text: String) {
+private fun ChatBubble(who: String, text: String, done: Boolean = true) {
     val mine = who == "you"
     if (!mine) {
         val isError = who == "error"
@@ -1515,15 +1517,17 @@ private fun ChatBubble(who: String, text: String) {
                 )
             } else {
                 // Fenced code (```) shows as a code block; the rest as text.
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (part in splitReply(text)) {
-                        when (part) {
-                            is ReplyPart.Prose -> Text(
-                                part.text,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            is ReplyPart.Code -> CodeBlock(part.lang, part.code)
+                LongPressCopy(text, enabled = done) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (part in splitReply(text)) {
+                            when (part) {
+                                is ReplyPart.Prose -> Text(
+                                    part.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                is ReplyPart.Code -> CodeBlock(part.lang, part.code)
+                            }
                         }
                     }
                 }
@@ -1533,18 +1537,20 @@ private fun ChatBubble(who: String, text: String) {
     }
     val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth(0.85f)
-                .wrapContentWidth(Alignment.End)
-                .ownBubble(shape)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            Text(
-                text.ifEmpty { "…" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = IsekaiColors.NavyDeep,
-            )
+        Box(Modifier.fillMaxWidth(0.85f).wrapContentWidth(Alignment.End)) {
+            LongPressCopy(text, enabled = text.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .ownBubble(shape)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text.ifEmpty { "…" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = IsekaiColors.NavyDeep,
+                    )
+                }
+            }
         }
     }
 }
