@@ -28,6 +28,11 @@ impl Identity {
         })
     }
 
+    /// An Identity that takes the request and never answers.
+    fn silent() -> IdentityClient<Self> {
+        Self::failing(0)
+    }
+
     fn failing(status: u16) -> IdentityClient<Self> {
         IdentityClient::new(Self {
             status,
@@ -46,6 +51,9 @@ impl ControlPlaneTransport for Identity {
         _body: Vec<u8>,
     ) -> anyhow::Result<HttpResponse> {
         self.asked.lock().unwrap().push(path.to_owned());
+        if self.status == 0 {
+            std::future::pending::<()>().await;
+        }
         Ok(HttpResponse {
             status: self.status,
             body: self.body.lock().unwrap().clone().into_bytes(),
@@ -285,11 +293,32 @@ async fn a_failure_to_ask_leaves_the_peer_due() {
         std::slice::from_ref(&p.id)
     );
 
-    let outcomes = check_due(&store, &Identity::failing(500), now())
+    let outcomes = check_due(&store, &Identity::failing(500), now(), CHECK_EVERY)
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 1);
     assert!(outcomes[0].1.is_err());
+    cleanup(&store);
+}
+
+/// An Identity that never answers is a failure to ask after
+/// [`ASK_TIMEOUT`], not a wait without end: a pairing that goes on to
+/// connect, and the daily round, wait on this.
+#[tokio::test(start_paused = true)]
+async fn an_identity_that_never_answers_is_given_up_on() {
+    let p = peer(1);
+    let store = holding("silent", &p, 1);
+    let started = tokio::time::Instant::now();
+    let e = check_with_identity(&store, &Identity::silent(), &p.id, now())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("did not answer"), "{e}");
+    assert_eq!(started.elapsed(), ASK_TIMEOUT);
+    assert_eq!(
+        store.record(&p.id).unwrap().unwrap().identity_checked_at,
+        None,
+        "still due"
+    );
     cleanup(&store);
 }
 
@@ -311,15 +340,37 @@ async fn which_peers_are_due() {
     expected.sort();
     assert_eq!(due, expected);
 
-    let outcomes = check_due(&store, &Identity::answering(&p.statements), now())
-        .await
-        .unwrap();
+    let outcomes = check_due(
+        &store,
+        &Identity::answering(&p.statements),
+        now(),
+        CHECK_EVERY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    let an_hour_on = now() + time::Duration::hours(1);
+    assert!(store
+        .due_for_identity_check(an_hour_on, CHECK_EVERY)
+        .unwrap()
+        .is_empty());
+    // **Asked for by hand** (`--check-key-logs`): every peer, however
+    // recently checked -- and still not one that is neither paired nor
+    // pinned.
+    let outcomes = check_due(
+        &store,
+        &Identity::answering(&p.statements),
+        an_hour_on,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcomes.len(), 2);
     assert!(store
         .due_for_identity_check(now() + time::Duration::hours(23), CHECK_EVERY)
         .unwrap()
         .is_empty());
-    let a_day_on = now() + time::Duration::hours(24);
+    let a_day_on = an_hour_on + time::Duration::hours(24);
     assert_eq!(
         store
             .due_for_identity_check(a_day_on, CHECK_EVERY)
