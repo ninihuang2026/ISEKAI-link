@@ -954,6 +954,47 @@ desktop（`portal-client` / `camera-*`）、Android（LMChat / Companion）、iO
 封印ファイルの書き出し、QR の読み取り（P3）。方法 2 の owner 端末（D8）。
 P3・P4・P6 と並行して進める。
 
+**分け方（2026-12-15 決定）**: P8a（保存と照合の土台）→ P8b（起動中のアプリでの Identity との
+定期照合、分岐したときの再ペアリングの案内）→ P8c（モバイル自身の鍵の履歴: パスワード、seq 1、
+封印ファイルの書き出し、回転。保存した Endpoint ID（P1b）もここで）。保存先は**アプリ専用の
+ディレクトリ**、iOS は**各 PR で Android と一緒に**変える（決定）。ML-DSA での新規登録をアプリで
+選べるようにするのは、既定を変えるときにまとめる。
+
+**保存先は既にあった**: Android の 2 つのアプリ（`IsekaiApplication` / `PortalApplication`）は
+`XDG_CONFIG_HOME` を `filesDir` に向けており、iOS の `config_dir()` は
+`Library/Application Support`。どちらもデスクトップと同じ `config_dir()` で届くので、FFI に
+保存先を渡すフィールドは要らない（Kotlin・Swift の FFI の面は変わらない）。足りなかったのは
+使う側だった。
+
+**P8a で入れたもの**:
+
+- **camera の FFI（`isekai-client-ffi::connect`）**: `AttestedPeer::from_connection`（保存なし）を
+  `camera_core::check_peer` と `paired::store()`（`camera-peers.json`）に替えた。
+  `camera-client` と同じく、相手の鍵の履歴を適用・保存し、固定済みの相手が言明なしで来れば
+  断る。断りは `ClientError::WrongPeer`（再試行では直らず、再ペアリングが出口、という既存の
+  意味に合う。アプリはこれを再試行しない）。**ただし記録が読めないとき（`PinRefused::Store`）は
+  `Connect`**: 相手のことではなく、再ペアリングでも直らない。capability で使う人を、できない
+  再ペアリングへ送らない（レビューで変更）。前は接続ごとに何も残らなかった。
+- **camera の FFI（`pair_with_code`）**: ペアリングを記録した後、Identity から履歴を取る
+  （`paired::cross_check`）。一覧の再取得と並行に行い、ペアリングは遅い方だけを待つ。
+- **portal の FFI（`connect`）**: `portal_core::session::peer_store()`（`portal-peers.json`）を
+  渡す（前は `None`）。照合での断りは新しい **`PortalError::PairAgain`**（記録が読めないときは
+  `Connect`）。アプリは再試行をやめる: チャット画面は `GiveUp` で「サーバとペアリングし直して」と
+  出し、`ShareService` は `Stuck` にして `paired_endpoint` が書き直される（再ペアリング）まで
+  待つ。前は他の失敗と同じく、間隔を空けて永遠に繋ぎ直していた（レビューで追加。P8b から前倒し）。
+- **アプリが前にしたペアリングを数える**: これまでの portal のアプリのペアリングは Kotlin の
+  `paired_endpoint` にしか無い。`connect` は `expected_endpoint` の相手に**記録がまったく無い
+  ときだけ**ペアリングとして記録する（`adopt_earlier_pairing`）。「paired」の記録が無いと、
+  分岐を記録できず照合の対象にもならない。記録が既にあれば触らない（`remember_pairing` は
+  記録をやり直すので、ピンや分岐を消してしまう）。（レビューで追加）
+- **portal の FFI（`pair_with_code`）**: ペアリングを記録し、Identity から履歴を取る。
+  `portal-client --pair` と同じ処理を `portal_core::session::remember_pairing` にまとめ、
+  両方から呼ぶ。どちらの失敗もペアリングを止めない。
+- **QR**: Android（`QrScanScreen`）と iOS（`QRScannerView`）が、読み取ったコードではなく
+  **読み取った内容そのもの**（`isekai://pair?code=…&ep=…`）を `pairWithCode` に渡す。P3 の
+  `ep` との照合がモバイルでも効く。`pairingCodeInScan` は「自分たちの QR か」の判定だけに使う。
+- **まだ**: 定期の照合（P8b）。
+
 ## 5. 設計の要点
 
 ### 5.1 ID と鍵を分ける
