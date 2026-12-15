@@ -1391,9 +1391,41 @@ fn retry_delay(failures: u32) -> Duration {
 /// error a machine meets the first time it does. An Endpoint cannot follow:
 /// its id is derived from its keypair and the same key cannot be registered
 /// twice, so the answer is a new key registered under the organization.
+///
+/// **Not with a key the ID was not derived from** (#521) -- normally one the
+/// Endpoint rotated to. Then there is a likelier reading to rule out first:
+/// Identity still holds an earlier key of this Endpoint and has not switched
+/// to the one signing (a rotation that reached the Proxy and not Identity, or
+/// one made by another tool). Making a new key on the tenant reading would
+/// throw away an Endpoint that is fine, so that reading comes first and the
+/// tenant one after it -- a rotated Endpoint can meet a changed sign-in too.
+/// Nothing here claims a rotation it has not seen: a key copied beside
+/// another Endpoint's `.id` looks the same from here.
 fn pop_failure_advice(error: &IdentityError, cfg: &P2pConfig) -> Option<String> {
     if error.kind().as_deref() != Some("pop-signature-invalid") {
         return None;
+    }
+    if !cfg.endpoint.is_first_key() {
+        return Some(format!(
+            // Worded apart from the tenant advice below on purpose: the phone
+            // app matches that one's opening words to answer with a sign-in
+            // hint, which is not the first thing to check here.
+            "Identity did not accept the {} key {} signed with (thumbprint {}). That is not \
+             the key this Endpoint's ID was derived from -- normally because the Endpoint \
+             rotated to it -- so check first whether Identity has switched to it: see where \
+             the key history and its rotation stand (`--key-log status`, or the Key history \
+             panel). A rotation handed to the proxy and not yet to Identity is carried on at \
+             the next start if this program started it; one made by another tool has to be \
+             finished by that tool. Identity gives the same answer for an Endpoint it does not \
+             find in the tenant the Auth0 token names, so if Identity holds this key and you \
+             have signed in to another organization or a personal account since, the way on \
+             is a new key registered under the sign-in you mean. That is a new Endpoint, and \
+             everything paired with this one has to pair again, so rule out the rotation \
+             first",
+            cfg.endpoint.alg(),
+            cfg.endpoint.endpoint_id(),
+            cfg.endpoint.jkt(),
+        ));
     }
     Some(format!(
         "Identity could not verify {}. It answers this both for a bad signature and for an \
@@ -1785,6 +1817,40 @@ mod tests {
         // the source is about to replace is one of them.
         let other = explain_issue_failure(problem(401, "token-invalid"), &cfg, false);
         assert!(!is_permanent(&other));
+    }
+
+    /// **With a key rotated to, a new key is not the first advice** (#521):
+    /// the likelier cause is an Identity that has not switched to it yet, and
+    /// a new key would throw the Endpoint away. The tenant reading is still
+    /// given, after it -- a rotated Endpoint can meet a changed sign-in too.
+    #[test]
+    fn a_rotated_key_is_told_to_check_the_rotation_before_starting_over() {
+        let first = EndpointIdentity::generate();
+        let rotated = EndpointIdentity::new(
+            first.endpoint_id(),
+            isekai_p2p_core::endpoint::EndpointKey::generate(),
+        )
+        .unwrap();
+        assert!(!rotated.is_first_key());
+        let cfg = P2pConfig {
+            endpoint: rotated,
+            ..a_config()
+        };
+        let text = pop_failure_advice(&problem(401, "pop-signature-invalid"), &cfg)
+            .expect("this one is explained");
+        assert!(text.contains(first.endpoint_id()), "{text}");
+        assert!(text.contains(&cfg.endpoint.jkt()), "{text}");
+        assert!(text.contains("--key-log status"), "{text}");
+        let rotation = text.find("rotated to").expect("the rotation is named");
+        let tenant = text.find("tenant").expect("the tenant reading is kept");
+        let new_key = text.find("new key").expect("and its way on");
+        assert!(
+            rotation < tenant && tenant < new_key,
+            "rotation first: {text}"
+        );
+        assert!(text.ends_with("rule out the rotation first"), "{text}");
+        // What the phone app matches to answer with a sign-in hint instead.
+        assert!(!text.contains("Identity could not verify"), "{text}");
     }
 
     /// Every other refusal is left as it came: this explains one message, it
