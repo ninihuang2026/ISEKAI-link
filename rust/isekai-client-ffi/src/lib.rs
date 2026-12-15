@@ -63,6 +63,13 @@ pub enum ConnectionState {
     Closed,
     /// The session failed (see the accompanying detail string).
     Failed,
+    /// **Final**: the camera was refused as not the one it claims to be --
+    /// its certificate is not for the key it signed for, or not for its name
+    /// (#517). Like [`ClientError::WrongPeer`], but found after [`connect`]
+    /// returned, in the video handshake. The detail says what, and whether
+    /// pairing again is the way on. **Do not reconnect**: it is refused the
+    /// same way every time.
+    WrongPeer,
 }
 
 /// Connection settings (mirrors the desktop GUI's P2P fields).
@@ -1348,6 +1355,7 @@ pub fn connect(
     let (migrate_tx, migrate_rx) = mpsc::channel::<(SocketAddr, SocketAddr)>(4);
     let paths = Arc::new(Mutex::new(Paths::default()));
     let observed = config.enable_migration.then(|| session.observed_address());
+    let pinned = pin.is_some();
 
     // Receiver: dials the video QUIC over the relay and delivers frames.
     let recv_shutdown = shutdown.clone();
@@ -1377,7 +1385,17 @@ pub fn connect(
                 },
             ) => {
                 if let Err(e) = received {
-                    recv_sink.on_state(ConnectionState::Failed, format!("{e:#}"));
+                    match camera_core::refused_for_good(&e, pinned) {
+                        Some(said) => recv_sink.on_state(ConnectionState::WrongPeer, said),
+                        None => recv_sink.on_state(ConnectionState::Failed, format!("{e:#}")),
+                    }
+                    // **And let go of the session**, as when the proxy ends
+                    // it below. Nothing else would: the apps drop their
+                    // reference on a failure without disconnecting, and the
+                    // camera would go on holding its relay leg for a viewer
+                    // that is gone -- or has just refused it. The `Closed`
+                    // that follows comes after the report above.
+                    recv_shutdown_on_end.cancel();
                 }
             }
             () = ended.cancelled() => {
