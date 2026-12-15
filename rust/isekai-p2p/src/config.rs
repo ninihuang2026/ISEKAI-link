@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointSigner, EndpointSigningKey};
+use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointSigner, EndpointSigningKey, KeyAlg};
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::Narrowing;
 use isekai_p2p_core::identity::{
@@ -86,7 +86,8 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
 }
 
 /// Load the Endpoint whose key is at `path`, generating and persisting one
-/// (EC P-256, PKCS#8 PEM) on first use.
+/// (EC P-256, PKCS#8 PEM) on first use. [`load_or_generate_endpoint_with`]
+/// makes another kind.
 ///
 /// **With the keys a rotation under way says sign what**
 /// ([`crate::key_continuity::KeyContinuity::with_active_keys`]): once the
@@ -102,7 +103,31 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
 /// long-lived material that must never leave the Endpoint; the ID is not
 /// secret, and is written the same way so that it is never half there.
 pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
-    Ok(with_active_keys(path, load_or_generate_as_filed(path)?))
+    load_or_generate_endpoint_with(path, KeyAlg::Es256)
+}
+
+/// [`load_or_generate_endpoint`], generating a key of the algorithm `alg`
+/// when there is none: ES256, or ML-DSA-65 (Identity spec §4.5, stage 1).
+///
+/// **`alg` says what a new key is, and nothing about a key that is there**,
+/// which is loaded whatever it is: a key rotated from ES256 to ML-DSA-65 is
+/// the same Endpoint. A caller that wants a mismatch refused compares
+/// [`EndpointSigningKey::alg`] itself.
+///
+/// **An ML-DSA-65 key is not made without its ID stored.** An EC first key
+/// can be told from a key rotated to, so its ID is derived again when the
+/// file cannot be written; an ML-DSA one only while no key history is beside
+/// it (`first_of`), and once one is, a key whose ID file is missing would not
+/// load. So if the ID cannot be written the new key is removed again, and
+/// this fails.
+pub fn load_or_generate_endpoint_with(
+    path: &Path,
+    alg: KeyAlg,
+) -> anyhow::Result<EndpointIdentity> {
+    Ok(with_active_keys(
+        path,
+        load_or_generate_as_filed(path, alg)?,
+    ))
 }
 
 /// The Endpoint `path` and the ID beside it make, with the keys the rotation
@@ -130,7 +155,7 @@ fn with_active_keys(path: &Path, endpoint: EndpointIdentity) -> EndpointIdentity
     }
 }
 
-fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
+fn load_or_generate_as_filed(path: &Path, alg: KeyAlg) -> anyhow::Result<EndpointIdentity> {
     let id_path = endpoint_id_path(path);
     if !path.exists() {
         // **Whatever ID is there belongs to a key that is gone.** Keeping it
@@ -157,7 +182,7 @@ fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
                 }
             }
         }
-        let endpoint = EndpointIdentity::generate();
+        let endpoint = EndpointIdentity::generate_with(alg)?;
         let pem = endpoint.key().to_key_file()?;
         // **Created only if still absent.** Two first starts on one path
         // would otherwise each write a key and then an ID, and could leave
@@ -166,7 +191,20 @@ fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
         let created = crate::secret::create_secret(path, pem.as_bytes())
             .with_context(|| format!("failed to write key at {}", path.display()))?;
         if created {
-            store_derived_id(&id_path, &endpoint);
+            if endpoint.key().as_ec().is_some() {
+                store_derived_id(&id_path, &endpoint);
+            } else if let Err(e) = write_endpoint_id(&id_path, endpoint.endpoint_id()) {
+                // Nothing has used the key yet: no Endpoint is lost.
+                let _ = std::fs::remove_file(path);
+                return Err(e).with_context(|| {
+                    format!(
+                        "an {} key is not kept without its Endpoint ID, and the ID could not \
+                         be written at {}; the new key was removed again",
+                        endpoint.alg(),
+                        id_path.display()
+                    )
+                });
+            }
             return Ok(endpoint);
         }
     }
@@ -217,23 +255,39 @@ pub fn load_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
 }
 
 /// The Endpoint a key with no stored ID makes: one named by the key, which
-/// only a first key -- always EC -- can be. **An ML-DSA key without its ID
-/// is refused**: it was rotated to, so the name is not in it, and deriving
-/// one would be a different Endpoint that nothing has registered.
+/// only a first key can be.
+///
+/// **An EC key is always taken as the first**: nothing rotates to EC. An
+/// ML-DSA key may be the first (registered with it) or one rotated to, and
+/// only the files beside it tell: **with no key history and no rotation file
+/// beside it, it is the first**, since a rotation needs both and leaves the
+/// history behind. That is what lets a first ML-DSA key whose ID file was
+/// never written -- a start that lost a race to make the key, or stopped
+/// between writing the key and its ID -- load as the Endpoint it is.
+/// **With either file there, it is refused**: deriving a name from a key
+/// rotated to would be a different Endpoint that nothing has registered.
 fn first_of(
     key: EndpointSigningKey,
     key_path: &Path,
     id_path: &Path,
 ) -> anyhow::Result<EndpointIdentity> {
+    let kept = crate::key_continuity::KeyContinuity::beside(key_path);
     match key {
         EndpointSigningKey::Ec(key) => Ok(EndpointIdentity::first(key)),
+        other if !kept.log_path().exists() && !kept.rotation_path().exists() => {
+            Ok(EndpointIdentity::first(other))
+        }
         other => anyhow::bail!(
-            "the Endpoint key at {} is {}, a key rotated to, and the Endpoint ID that belongs \
-             with it is not at {}: an Endpoint's name cannot be derived from any key but its \
-             first. Put the ID file back beside the key",
+            "the Endpoint key at {} is {}, and the Endpoint ID that belongs with it is not at \
+             {}: with a key history beside it, it may be a key rotated to, and an Endpoint's \
+             name cannot be derived from any key but its first. Put the ID file back beside \
+             the key. (If this key is the Endpoint's first -- it was registered as {} -- its \
+             ID is {}.)",
             key_path.display(),
             other.alg(),
             id_path.display(),
+            other.alg(),
+            other.derive_endpoint_id(),
         ),
     }
 }
@@ -2015,6 +2069,60 @@ mod tests {
         cleanup(&path);
     }
 
+    /// A new key can be ML-DSA-65, named by its own thumbprint and stored
+    /// with its ID. A key that is there is loaded whatever is asked for a new
+    /// one. Without its ID file it does not load -- it could be a key rotated
+    /// to -- and the refusal says what the ID would be if it is the first.
+    #[test]
+    fn a_new_key_can_be_ml_dsa_and_keeps_its_id() {
+        let path = scratch_key("ml-dsa-first");
+        let id_path = endpoint_id_path(&path);
+        let made = load_or_generate_endpoint_with(&path, KeyAlg::MlDsa65).unwrap();
+        assert_eq!(made.alg(), KeyAlg::MlDsa65);
+        assert!(made.is_first_key());
+        assert_eq!(
+            std::fs::read_to_string(&id_path).unwrap().trim(),
+            made.endpoint_id()
+        );
+
+        // Loaded as it is, by either call.
+        let again = load_or_generate_endpoint(&path).unwrap();
+        assert_eq!(again.endpoint_id(), made.endpoint_id());
+        assert_eq!(again.alg(), KeyAlg::MlDsa65);
+        assert_eq!(load_endpoint(&path).unwrap().jkt(), made.jkt());
+
+        // Its ID file never written -- a start that lost the race to make
+        // it, or stopped in between: with nothing beside it, it is the first
+        // key, and loads as the Endpoint it is. The start that may write
+        // stores the ID again.
+        std::fs::remove_file(&id_path).unwrap();
+        assert_eq!(
+            load_endpoint(&path).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        assert!(!id_path.exists(), "load_endpoint must not write");
+        assert_eq!(
+            load_or_generate_endpoint(&path).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&id_path).unwrap().trim(),
+            made.endpoint_id()
+        );
+
+        // With a key history beside it, it may be a key rotated to: refused,
+        // saying what the ID is if it is the first.
+        std::fs::remove_file(&id_path).unwrap();
+        let kept = crate::key_continuity::KeyContinuity::beside(&path);
+        std::fs::write(kept.log_path(), b"{}").unwrap();
+        let e = format!("{:#}", load_endpoint(&path).unwrap_err());
+        assert!(e.contains(made.endpoint_id()), "{e}");
+        assert!(e.contains("Put the ID file back"), "{e}");
+        let _ = std::fs::remove_file(kept.log_path());
+
+        cleanup(&path);
+    }
+
     /// An ID left behind by a key that was deleted would name the new key's
     /// Endpoint after the old one.
     #[test]
@@ -2401,9 +2509,10 @@ mod tests {
         }
     }
 
-    /// An ML-DSA key -- one rotated to -- is read with the ID beside it, and
-    /// signs for that name; without the ID it is refused, since no name can
-    /// be derived from it. Neither load writes anything.
+    /// An ML-DSA key -- one rotated to, with the key history beside it -- is
+    /// read with the ID beside it, and signs for that name; without the ID it
+    /// is refused, since no name can be derived from it. Neither load writes
+    /// anything.
     #[test]
     fn an_ml_dsa_key_signs_for_its_stored_id() {
         let path = scratch_key("ml-dsa");
@@ -2411,6 +2520,10 @@ mod tests {
         let key = MlDsaKey::generate();
         std::fs::write(&path, key.to_key_file().as_bytes()).unwrap();
         let id_path = endpoint_id_path(&path);
+        let history = crate::key_continuity::KeyContinuity::beside(&path)
+            .log_path()
+            .to_path_buf();
+        std::fs::write(&history, b"{}").unwrap();
 
         for loaded in [load_endpoint(&path), load_or_generate_endpoint(&path)] {
             let text = format!("{:#}", loaded.unwrap_err());
@@ -2434,6 +2547,7 @@ mod tests {
         }
         // Not overwritten with a PEM.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), *key.to_key_file());
+        let _ = std::fs::remove_file(&history);
         cleanup(&path);
     }
 
@@ -2441,7 +2555,13 @@ mod tests {
     /// gets the key that stayed, and the ID beside it is that key's.
     #[test]
     fn racing_first_starts_agree_on_one_endpoint() {
-        for round in 0..20 {
+        // An ML-DSA key too, whose ID cannot be derived once it has a
+        // history: a start that reads the key before its ID is written takes
+        // it as the first key it is.
+        for (round, alg) in (0..20)
+            .map(|r| (r, KeyAlg::Es256))
+            .chain((20..30).map(|r| (r, KeyAlg::MlDsa65)))
+        {
             let path = scratch_key(&format!("race-{round}"));
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
             let ids: Vec<String> = (0..8)
@@ -2449,7 +2569,7 @@ mod tests {
                     let (path, barrier) = (path.clone(), barrier.clone());
                     std::thread::spawn(move || {
                         barrier.wait();
-                        load_or_generate_endpoint(&path)
+                        load_or_generate_endpoint_with(&path, alg)
                             .unwrap()
                             .endpoint_id()
                             .to_owned()
@@ -2461,6 +2581,7 @@ mod tests {
                 .collect();
             assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
             assert_eq!(load_endpoint(&path).unwrap().endpoint_id(), ids[0]);
+            assert_eq!(load_endpoint(&path).unwrap().alg(), alg);
             cleanup(&path);
         }
     }
