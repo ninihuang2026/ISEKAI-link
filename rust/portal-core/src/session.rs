@@ -522,6 +522,19 @@ pub async fn remember_pairing(
     remember_pairing_in(&peer_store()?, cfg, server).await
 }
 
+/// [`isekai_p2p::cross_check::round_for_an_app`] on this device's record of
+/// its servers: the daily round, for an app that has no process running all
+/// day to keep it, and every server whose fork is on record. Cheap to call
+/// often: a server checked within the day is not asked about again.
+pub async fn check_due_key_histories(
+    identity_url: &str,
+    identity_http3: bool,
+) -> anyhow::Result<Vec<isekai_p2p::cross_check::AppRoundOutcome>> {
+    let store = peer_store()?;
+    let identity = isekai_p2p::enrollment::Identity::new(identity_url.to_owned(), identity_http3);
+    isekai_p2p::cross_check::round_for_an_app(&identity, &store).await
+}
+
 /// [`remember_pairing`] in `store`.
 async fn remember_pairing_in(
     store: &PeerStore,

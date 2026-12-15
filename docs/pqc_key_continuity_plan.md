@@ -993,7 +993,32 @@ P3・P4・P6 と並行して進める。
 - **QR**: Android（`QrScanScreen`）と iOS（`QRScannerView`）が、読み取ったコードではなく
   **読み取った内容そのもの**（`isekai://pair?code=…&ep=…`）を `pairWithCode` に渡す。P3 の
   `ep` との照合がモバイルでも効く。`pairingCodeInScan` は「自分たちの QR か」の判定だけに使う。
-- **まだ**: 定期の照合（P8b）。
+
+**P8b で入れたもの**:
+
+- **アプリが前面に来るたびに照合する**: デスクトップは一日中動くプロセスの中で
+  `keep_checking` を回すが、アプリにはその置き場所が無い。そこで FFI に一回きりの
+  **`check_key_histories`** を足した（camera は `ClientConfig`、portal は Identity の URL を取る）。
+  照合するのは**最後の照合から 1 日（`CHECK_EVERY`）以上たった相手だけ**なので、ほとんどの呼び出しは
+  何も送らない。照合で分かったこと（進んだ頭、分岐）はコアが保存し、分岐した相手への次の接続は
+  断られる。
+- 返すのは相手ごとの `KeyHistoryCheck { endpoint, pair_again, detail }`。`pair_again` は
+  **分岐が記録されたときだけ**（`CrossCheck::needs_pairing_again`。ペアリングしていない相手の
+  分岐は記録されず、何も断らない）。
+- **記録された分岐は毎回返す**（`cross_check::round_for_an_app`、`PeerStore::forked_peers`）。
+  分岐した相手は二度と照合の対象にならないので、照合の結果だけだと分岐は一度しか伝わらない。
+  その一度を、アプリは失いうる（答えの前に画面が消えた、状態の欄が上書きされた）。記録から
+  読み直すので、再ペアリングするまで前面に来るたびに伝わる（レビューで変更）。
+- **1 回の照合は 60 秒まで**（`APP_ROUND_DEADLINE`）。相手 1 つは既に 20 秒
+  （`ASK_TIMEOUT`）で切れるが、相手が多いと合計に上限が無かった。間に合わなかった相手は
+  次に回る（レビューで追加）。
+- 呼ぶ場所: Android の camera（`ViewerScreen` の `ON_RESUME`）と portal（`PortalScreen` の
+  `ON_RESUME`）。どちらも同意の画面の後ろにある。iOS は起動時（`prepare`）と前面に来たとき
+  （`willEnterForeground`）。起動時の `.task` は同意の画面が出ていても走るので、
+  `PrivacyConsentStore.hasAgreed()` で確かめてから呼ぶ。
+- `pair_again` の相手があれば、状態の欄に「<名前> とペアリングし直して」と理由を出す。
+  `ShareService`（バックグラウンドの共有）からは呼ばない: 分岐した相手への接続は
+  `PairAgain` で止まり、再ペアリングを待つ（P8a）。
 
 ## 5. 設計の要点
 
