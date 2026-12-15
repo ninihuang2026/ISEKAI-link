@@ -732,6 +732,10 @@ impl MyApp {
         let video_key_path = video_key_path_beside(&key_path);
         // To tell a session that ended on its own from one Close ended.
         let activity_shutdown = shutdown.clone();
+        // The key this Open is for is the one the panel shows: what a
+        // previous Open said or read about another key is gone, and any of
+        // its tasks still running writes nothing here (#520).
+        self.key_log.show(&key_path);
         let key_log = self.key_log.refresher();
 
         let handle = tokio::spawn(async move {
@@ -764,6 +768,9 @@ impl MyApp {
                 Some(std::path::Path::new(&video_key_path)),
             )
             .await;
+            // The panel, read now that the rotation is carried on: whether
+            // the session goes on to stand up or not (#520).
+            key_log.clone().anew(key_path.clone()).await;
             // Automatic, since the proxy has already checked that a grant
             // authorizes the peer and this is what removes the operator from
             // the connection path. The UI shows who is connected.

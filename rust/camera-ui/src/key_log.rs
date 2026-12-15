@@ -63,6 +63,40 @@ struct View {
     said: Vec<String>,
     /// Whether one of the history's actions is running.
     busy: bool,
+    /// **The key the panel shows**, set by the window and only by it
+    /// ([`KeyLogPanel::show`]) -- never by a task finishing (#520).
+    ///
+    /// Reads and actions run in tasks of their own, and nothing orders them:
+    /// a read started for a key the field no longer names, an action's
+    /// follow-up for the key it was clicked on, a start the window has since
+    /// stopped. Each writes only while this still names its key, so whichever
+    /// finishes last cannot put another key's history -- or what was said
+    /// about it -- under this one.
+    target: Option<String>,
+}
+
+impl View {
+    /// Whether what was read or said about `key_path` belongs on the panel.
+    /// The first read of a panel nobody has pointed at a key yet decides.
+    fn shows(&mut self, key_path: &str) -> bool {
+        match &self.target {
+            None => {
+                self.target = Some(key_path.to_owned());
+                true
+            }
+            Some(target) => target == key_path,
+        }
+    }
+}
+
+/// Write what an action said about the key at `key_path`, if the panel still
+/// shows that key, and end its busy state either way.
+fn tell(view: &Mutex<View>, key_path: &str, said: Vec<String>) {
+    let mut v = view.lock().unwrap();
+    v.busy = false;
+    if v.shows(key_path) {
+        v.said = said;
+    }
 }
 
 /// The key history's panel, and the fields it keeps between frames.
@@ -91,6 +125,32 @@ impl KeyLogPanel {
             export: export.to_owned(),
             password_id: egui::Id::new("key-log-password"),
             again_id: egui::Id::new("key-log-again"),
+        }
+    }
+
+    /// Point the panel at the key at `key_path`, from the window. Answers
+    /// whether that is another key than it showed: then what was said and
+    /// read about the last one is gone, and whatever is still running for it
+    /// writes nothing here (#520).
+    pub fn show(&self, key_path: &str) -> bool {
+        let mut v = self.view.lock().unwrap();
+        if v.target.as_deref() == Some(key_path) {
+            return false;
+        }
+        *v = View {
+            target: Some(key_path.to_owned()),
+            busy: v.busy,
+            ..View::default()
+        };
+        true
+    }
+
+    /// Read the key history of the key at `key_path` -- the first time, and
+    /// again whenever `key_path` has changed since. For an app whose key path
+    /// is a field that can be edited while the panel shows.
+    pub fn read_for(&self, key_path: &str) {
+        if self.show(key_path) {
+            self.refresh(key_path, None);
         }
     }
 
@@ -210,10 +270,8 @@ impl KeyLogPanel {
         )
     }
 
-    fn said(&self, said: Vec<String>) {
-        let mut v = self.view.lock().unwrap();
-        v.said = said;
-        v.busy = false;
+    fn said(&self, key_path: &str, said: Vec<String>) {
+        tell(&self.view, key_path, said);
     }
 
     /// Do what [`Self::ui`] returned, for the key at `key_path`. `cfg` is
@@ -225,7 +283,12 @@ impl KeyLogPanel {
         // would be the history of an Endpoint nobody has paired with.
         let endpoint = match camera_core::load_endpoint(Path::new(key_path)) {
             Ok(endpoint) => endpoint,
-            Err(e) => return self.said(vec![format!("no Endpoint key at {key_path}: {e:#}")]),
+            Err(e) => {
+                return self.said(
+                    key_path,
+                    vec![format!("no Endpoint key at {key_path}: {e:#}")],
+                );
+            }
         };
         let kept = KeyContinuity::beside(Path::new(key_path));
         let id = endpoint.endpoint_id().to_owned();
@@ -235,11 +298,14 @@ impl KeyLogPanel {
         match action {
             Action::Issue { password, again } => {
                 if *password != *again {
-                    return self.said(vec!["The two passwords differ; nothing was issued.".into()]);
+                    return self.said(
+                        &key_path,
+                        vec!["The two passwords differ; nothing was issued.".into()],
+                    );
                 }
                 // Before the second of sealing, not after it.
                 if let Err(e) = camera_core::key_continuity::check_password(password.as_bytes()) {
-                    return self.said(vec![e.to_string()]);
+                    return self.said(&key_path, vec![e.to_string()]);
                 }
                 self.view.lock().unwrap().busy = true;
                 tokio::spawn(async move {
@@ -262,11 +328,7 @@ impl KeyLogPanel {
                         Err(e) => vec![format!("issuing stopped: {e}")],
                     };
                     let failed = !said.is_empty();
-                    {
-                        let mut v = view.lock().unwrap();
-                        v.said = said;
-                        v.busy = false;
-                    }
+                    tell(&view, &key_path, said);
                     if !failed {
                         refresh(view, program, key_path, cfg).await;
                     }
@@ -286,9 +348,7 @@ impl KeyLogPanel {
                         Ok(Err(e)) => e.to_string(),
                         Err(e) => format!("checking stopped: {e}"),
                     };
-                    let mut v = view.lock().unwrap();
-                    v.said = vec![line];
-                    v.busy = false;
+                    tell(&view, &key_path, vec![line]);
                 });
             }
             // Steps 1-3 of a key rotation, off the runtime's threads. The
@@ -317,19 +377,19 @@ impl KeyLogPanel {
                         Ok(Err(e)) => vec![e.to_string()],
                         Err(e) => vec![format!("rotating stopped: {e}")],
                     };
-                    {
-                        let mut v = view.lock().unwrap();
-                        v.said = said;
-                        v.busy = false;
-                    }
+                    tell(&view, &key_path, said);
                     refresh(view, program, key_path, None).await;
                 });
             }
             Action::SendAgain => {
                 let Some(cfg) = cfg else {
-                    return self.said(vec![
-                        "Not signed in, so nothing could be sent; sign in and try again.".into(),
-                    ]);
+                    return self.said(
+                        &key_path,
+                        vec![
+                            "Not signed in, so nothing could be sent; sign in and try again."
+                                .into(),
+                        ],
+                    );
                 };
                 self.view.lock().unwrap().busy = true;
                 tokio::spawn(async move {
@@ -340,11 +400,7 @@ impl KeyLogPanel {
                             .collect(),
                         Err(e) => vec![e.to_string()],
                     };
-                    {
-                        let mut v = view.lock().unwrap();
-                        v.said = said;
-                        v.busy = false;
-                    }
+                    tell(&view, &key_path, said);
                     refresh(view, program, key_path, None).await;
                 });
             }
@@ -357,7 +413,7 @@ impl KeyLogPanel {
                     ),
                     Err(e) => e.to_string(),
                 };
-                self.said(vec![line]);
+                self.said(&key_path, vec![line]);
             }
         }
     }
@@ -375,6 +431,31 @@ impl Refresher {
     pub async fn run(self, key_path: String, hand_over: Option<P2pConfig>) {
         refresh(self.view, self.program, key_path, hand_over).await
     }
+
+    /// Start the panel over for a new start -- the camera's Open, the
+    /// viewer's connect -- once its key rotation has been carried on: what
+    /// the last action said is dropped, and where the history stands now is
+    /// read, **whether or not the start goes on to succeed** (#520).
+    ///
+    /// What an action said is about the moment it was done -- "nothing has
+    /// been sent; stop and start" -- and a start is what makes it stale. And
+    /// carrying a rotation on changes who holds the head, before anything
+    /// else in the start; read only once the session stood up, a start that
+    /// failed after carrying it left "not yet held" on the panel.
+    ///
+    /// Only for the key the window shows ([`KeyLogPanel::show`]): a start the
+    /// window has since stopped, for a key it no longer names, changes
+    /// nothing.
+    pub async fn anew(self, key_path: String) {
+        {
+            let mut v = self.view.lock().unwrap();
+            if !v.shows(&key_path) {
+                return;
+            }
+            v.said.clear();
+        }
+        refresh(self.view, self.program, key_path, None).await
+    }
 }
 
 /// Read where the key history stands into `view`, handing it over first with
@@ -388,10 +469,16 @@ async fn refresh(
     let id = match camera_core::load_endpoint(Path::new(&key_path)) {
         Ok(endpoint) => endpoint.endpoint_id().to_owned(),
         Err(_) => {
-            // No key yet: nothing to keep a history of.
+            // No key yet: nothing to keep a history of, nor a rotation --
+            // nothing read about a key that was there before is left.
             let mut v = view.lock().unwrap();
-            v.status = Some("no Endpoint key yet".to_owned());
-            v.keyed = false;
+            if v.shows(&key_path) {
+                v.status = Some("no Endpoint key yet".to_owned());
+                v.keyed = false;
+                v.unissued = false;
+                v.refused = false;
+                v.rotation = None;
+            }
             return;
         }
     };
@@ -420,6 +507,10 @@ async fn refresh(
     }
     let rotation = kept.rotation(&id);
     let mut v = view.lock().unwrap();
+    // Read for a key the panel no longer shows: written nowhere.
+    if !v.shows(&key_path) {
+        return;
+    }
     v.keyed = true;
     v.rotation = match rotation {
         Ok(rotation) => rotation.map(|rotation| format!("Key {rotation}")),
@@ -482,5 +573,51 @@ mod tests {
         let v = view.lock().unwrap();
         assert_eq!(v.status.as_deref(), Some("no Endpoint key yet"));
         assert!(!v.keyed);
+    }
+
+    /// The panel shows the key the window points it at, and only that: what
+    /// was read or said about another key -- a read that finishes late, an
+    /// action's answer, a start since stopped -- is written nowhere (#520).
+    #[tokio::test]
+    async fn only_the_key_the_window_shows_is_written() {
+        let program = Program {
+            after_rotate: "",
+            issue_where: "",
+        };
+        let panel = KeyLogPanel::new(program, "");
+        let dir = std::env::temp_dir().join(format!("camera-ui-said-{}", std::process::id()));
+        let one = dir.join("one.pem").display().to_string();
+        let other = dir.join("other.pem").display().to_string();
+        let view = || panel.view.lock().unwrap();
+
+        assert!(panel.show(&one));
+        assert!(!panel.show(&one), "the same key is not another");
+        tell(&panel.view, &one, vec!["about one".into()]);
+        refresh(Arc::clone(&panel.view), program, one.clone(), None).await;
+        assert_eq!(
+            view().said,
+            ["about one"],
+            "a read of the same key keeps it"
+        );
+
+        view().rotation = Some("Key rotation of one".into());
+        assert!(panel.show(&other));
+        assert!(view().said.is_empty() && view().rotation.is_none());
+        assert_eq!(view().status, None);
+
+        // Late, for the key the window has left.
+        refresh(Arc::clone(&panel.view), program, one.clone(), None).await;
+        tell(&panel.view, &one, vec!["about one".into()]);
+        panel.refresher().anew(one.clone()).await;
+        assert_eq!(view().status, None, "{:?}", view().status);
+        assert!(view().said.is_empty());
+
+        // For the key it shows: a missing key leaves no rotation behind.
+        view().rotation = Some("stale".into());
+        tell(&panel.view, &other, vec!["about other".into()]);
+        panel.refresher().anew(other.clone()).await;
+        assert!(view().said.is_empty(), "a new start drops what was said");
+        assert_eq!(view().status.as_deref(), Some("no Endpoint key yet"));
+        assert!(view().rotation.is_none() && !view().keyed);
     }
 }
