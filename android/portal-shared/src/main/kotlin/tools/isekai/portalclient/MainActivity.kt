@@ -2277,91 +2277,91 @@ private fun askOllamaChatStream(
     }
 }.flowOn(Dispatchers.IO)
 
-    /**
-     * Runs [block], a blocking exchange on this connection, and closes the
-     * connection the moment the calling coroutine is cancelled (Stop).
-     *
-     * Cancelling alone is not enough: [block] sits in a blocking read, which a
-     * coroutine cancel cannot interrupt. That read only ends at the next
-     * fragment, or never while the server is still loading the model (the
-     * first fragment can take ~40 s then). Closing the connection from another
-     * thread ends the read at once, and the server sees the client go, so it
-     * stops generating too.
-     */
-    private suspend fun <T> HttpURLConnection.closedOnCancel(block: suspend () -> T): T = coroutineScope {
-        val closer = launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                awaitCancellation()
-            } finally {
-                disconnect()
-            }
-        }
+/**
+ * Runs [block], a blocking exchange on this connection, and closes the
+ * connection the moment the calling coroutine is cancelled (Stop).
+ *
+ * Cancelling alone is not enough: [block] sits in a blocking read, which a
+ * coroutine cancel cannot interrupt. That read only ends at the next
+ * fragment, or never while the server is still loading the model (the
+ * first fragment can take ~40 s then). Closing the connection from another
+ * thread ends the read at once, and the server sees the client go, so it
+ * stops generating too.
+ */
+private suspend fun <T> HttpURLConnection.closedOnCancel(block: suspend () -> T): T = coroutineScope {
+    val closer = launch(start = CoroutineStart.UNDISPATCHED) {
         try {
-            block()
+            awaitCancellation()
         } finally {
-            closer.cancel()
+            disconnect()
         }
     }
-
-    /**
-     * The `messages` array both chat APIs take: system prompt, then the earlier
-     * turns, then this one. Replies from either backend count as "assistant", so
-     * history carries over when switching between them mid-conversation.
-     */
-    private fun chatMessages(
-        history: List<Pair<String, String>>,
-        prompt: String,
-        systemPrompt: String,
-    ): JSONArray {
-        val messages = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", systemPrompt))
-        for ((who, text) in history) {
-            val role = when (who) {
-                "you" -> "user"
-                "error" -> continue // not real conversation content
-                else -> "assistant" // a Backend.service: "ollama" or "lemonade"
-            }
-            messages.put(JSONObject().put("role", role).put("content", text))
-        }
-        messages.put(JSONObject().put("role", "user").put("content", prompt))
-        return messages
+    try {
+        block()
+    } finally {
+        closer.cancel()
     }
+}
 
-    /**
-     * Lemonade's counterpart to [askOllamaChatStream]: its OpenAI-compatible
-     * `/api/v1/chat/completions`, streamed as server-sent events -- `data: {...}`
-     * lines carrying `choices[0].delta.content`, ending with `data: [DONE]`.
-     * Same read-timeout reasoning as the Ollama path (Lemonade forwards to the
-     * same Ollama, so the same cold-load wait applies).
-     *
-     * `reasoning_effort: "none"` is what turns qwen3.5's thinking off on this
-     * API; Ollama's own `think: false` isn't understood here. Without it the
-     * first minute or so of the stream is reasoning-only deltas with empty
-     * `content`.
-     */
-    private fun askLemonadeChatStream(
-        port: Int,
-        model: String,
-        history: List<Pair<String, String>>,
-        prompt: String,
-        systemPrompt: String,
-    ): Flow<String> = flow {
-        val url = URL("http://127.0.0.1:$port/api/v1/chat/completions")
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("Accept", "text/event-stream")
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 90_000
+/**
+ * The `messages` array both chat APIs take: system prompt, then the earlier
+ * turns, then this one. Replies from either backend count as "assistant", so
+ * history carries over when switching between them mid-conversation.
+ */
+private fun chatMessages(
+    history: List<Pair<String, String>>,
+    prompt: String,
+    systemPrompt: String,
+): JSONArray {
+    val messages = JSONArray()
+        .put(JSONObject().put("role", "system").put("content", systemPrompt))
+    for ((who, text) in history) {
+        val role = when (who) {
+            "you" -> "user"
+            "error" -> continue // not real conversation content
+            else -> "assistant" // a Backend.service: "ollama" or "lemonade"
+        }
+        messages.put(JSONObject().put("role", role).put("content", text))
+    }
+    messages.put(JSONObject().put("role", "user").put("content", prompt))
+    return messages
+}
 
-        val body = JSONObject()
-            .put("model", model)
-            .put("messages", chatMessages(history, prompt, systemPrompt))
-            .put("stream", true)
-            .put("reasoning_effort", "none")
-            .put("max_tokens", 500)
-            .toString()
+/**
+ * Lemonade's counterpart to [askOllamaChatStream]: its OpenAI-compatible
+ * `/api/v1/chat/completions`, streamed as server-sent events -- `data: {...}`
+ * lines carrying `choices[0].delta.content`, ending with `data: [DONE]`.
+ * Same read-timeout reasoning as the Ollama path (Lemonade forwards to the
+ * same Ollama, so the same cold-load wait applies).
+ *
+ * `reasoning_effort: "none"` is what turns qwen3.5's thinking off on this
+ * API; Ollama's own `think: false` isn't understood here. Without it the
+ * first minute or so of the stream is reasoning-only deltas with empty
+ * `content`.
+ */
+private fun askLemonadeChatStream(
+    port: Int,
+    model: String,
+    history: List<Pair<String, String>>,
+    prompt: String,
+    systemPrompt: String,
+): Flow<String> = flow {
+    val url = URL("http://127.0.0.1:$port/api/v1/chat/completions")
+    val conn = url.openConnection() as HttpURLConnection
+    conn.requestMethod = "POST"
+    conn.doOutput = true
+    conn.setRequestProperty("Content-Type", "application/json")
+    conn.setRequestProperty("Accept", "text/event-stream")
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 90_000
+
+    val body = JSONObject()
+        .put("model", model)
+        .put("messages", chatMessages(history, prompt, systemPrompt))
+        .put("stream", true)
+        .put("reasoning_effort", "none")
+        .put("max_tokens", 500)
+        .toString()
     conn.closedOnCancel {
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
 
