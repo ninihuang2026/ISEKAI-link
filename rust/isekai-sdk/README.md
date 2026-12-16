@@ -86,9 +86,10 @@ open on any other device, your phone included, to confirm the code.
 run (and again if the policy changes); `--show-privacy-policy` prints it.
 
 That leaves `portal-client-auth0.json` in that directory — **the token store
-this crate reads**. `--login` writes only the token store: the `--key` file is
-made the first time something registers with it.
-`portal-client --key … --whoami` prints the Endpoint ID it belongs to.
+this crate reads**. `--login` writes only the token store. The `--key` file is
+made the first time `portal-client` runs with it for anything else, which is
+usually the next command: `portal-client --key … --whoami` makes the key if it
+is not there yet, and prints the Endpoint ID that key belongs to.
 
 ### 2. Echo something
 
