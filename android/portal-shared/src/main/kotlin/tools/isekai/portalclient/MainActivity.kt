@@ -47,6 +47,7 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -501,31 +502,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         )
     }
     var paired by remember { mutableStateOf(pairedEndpoint.isNotEmpty()) }
-
-    // The two ways on from a key that would not open (#530).
-    fun openAgain() {
-        opened = runCatching { openThisEndpoint(keyFile) }
-        // A key made by this open is new to Identity, and has to be
-        // registered at pairing -- whatever the failed first open left here.
-        if (opened.getOrNull()?.made == true) register = true
-    }
-    // A new Endpoint: the server has to be paired with again.
-    fun startAsNewEndpoint() {
-        opened = runCatching {
-            keyFile.delete()
-            forgetEndpoint()
-            openThisEndpoint(keyFile)
-        }
-        register = opened.getOrNull()?.made == true
-        if (opened.isSuccess) {
-            // **The pairing goes with the old Endpoint**: the server's grant
-            // names it, not this one. Left in place, LocalLine offered Connect
-            // against a server this key was never paired with.
-            runCatching { pairedFile.delete() }
-            paired = false
-            config = config.copy(expectedEndpoint = "")
-        }
-    }
     var session by remember { mutableStateOf<PortalSession?>(null) }
 
     /**
@@ -589,6 +565,35 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         mutableStateOf(if (pairedEndpoint.isEmpty()) "" else "Paired with $pairedEndpoint")
     }
     var statusIsError by remember { mutableStateOf(false) }
+
+    // The two ways on from a key that would not open (#530).
+    fun openAgain() {
+        opened = runCatching { openThisEndpoint(keyFile) }
+        // A key made by this open is new to Identity, and has to be
+        // registered at pairing -- whatever the failed first open left here.
+        if (opened.getOrNull()?.made == true) register = true
+    }
+    // A new Endpoint: the server has to be paired with again.
+    fun startAsNewEndpoint() {
+        opened = runCatching {
+            keyFile.delete()
+            forgetEndpoint()
+            openThisEndpoint(keyFile)
+        }
+        register = opened.getOrNull()?.made == true
+        if (opened.isSuccess) {
+            // **The pairing goes with the old Endpoint**: the server's grant
+            // names it, not this one. Left in place, LocalLine offered Connect
+            // against a server this key was never paired with.
+            runCatching { pairedFile.delete() }
+            paired = false
+            config = config.copy(expectedEndpoint = "")
+            // Nor is "Paired with <the old server>" left on screen (#532).
+            status = "This app is a new Endpoint now: pair with your server again."
+            statusIsError = false
+        }
+    }
+
     var busy by remember { mutableStateOf(false) }
 
     // The servers' key histories, cross-checked with Identity each time the
@@ -1313,7 +1318,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     )
                 }
 
-                KeyHistorySection(config, signedIn = authTokens != null) { currentAuth0Token() }
+                KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
             }
         }
         return
@@ -1655,7 +1660,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    KeyHistorySection(config, signedIn = authTokens != null) { currentAuth0Token() }
+                    KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
                 }
             },
             confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
@@ -1906,7 +1911,12 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
  * taken it yet.
  */
 @Composable
-private fun KeyHistorySection(config: PortalConfig, signedIn: Boolean, token: suspend () -> String) {
+private fun KeyHistorySection(
+    config: PortalConfig,
+    endpointId: String,
+    signedIn: Boolean,
+    token: suspend () -> String,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<KeyHistoryView?>(null) }
@@ -1917,8 +1927,14 @@ private fun KeyHistorySection(config: PortalConfig, signedIn: Boolean, token: su
 
     suspend fun withToken(): PortalConfig = config.copy(auth0Token = runCatching { token() }.getOrDefault(""))
 
+    // **One read at a time, the latest** (#532 review): a read started for
+    // the Endpoint before -- waiting on a token, say -- and finishing last
+    // would put that Endpoint's answer back.
+    var reading by remember { mutableStateOf<Job?>(null) }
+
     fun refresh() {
-        scope.launch {
+        reading?.cancel()
+        reading = scope.launch {
             val signed = withToken()
             val read = withContext(Dispatchers.IO) { keyHistory(signed) }
             view = read
@@ -1944,8 +1960,10 @@ private fun KeyHistorySection(config: PortalConfig, signedIn: Boolean, token: su
     }
 
     // Again on signing in: that is when a history issued offline can be
-    // handed over.
-    LaunchedEffect(signedIn) { refresh() }
+    // handed over. And again when the Endpoint changes -- opened after a
+    // failure, or started over -- or the panel goes on describing the key
+    // that was not there (#532).
+    LaunchedEffect(signedIn, endpointId) { refresh() }
     val saveSealed =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
