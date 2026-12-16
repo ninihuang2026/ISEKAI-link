@@ -46,10 +46,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -631,6 +634,13 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     }
 
     /**
+     * The reply being streamed, while there is one: what Stop cancels.
+     * `busy` is set for the same span, so Pair, Connect and the prompt
+     * field stay locked out exactly as before.
+     */
+    var replyJob by remember { mutableStateOf<Job?>(null) }
+
+    /**
      * Whether a session is wanted — true from Connect until Disconnect.
      *
      * **This is the intent `session == null` used to stand in for**, and the
@@ -1071,7 +1081,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         chatLog = chatLog + ("you" to userPrompt) + (who to "")
         prompt = ""
         busy = true
-        scope.launch {
+        replyJob = scope.launch {
             try {
                 val stream = when (target) {
                     Backend.OLLAMA -> askOllamaChatStream(port, targetModel, history, userPrompt, systemPrompt)
@@ -1082,6 +1092,20 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     chatLog = chatLog.dropLast(1) + (last.first to last.second + delta)
                 }
             } catch (e: Exception) {
+                // Stop: keep what arrived so far as the reply, and say
+                // nothing more. An empty placeholder goes, so the
+                // conversation does not show (or resend) a blank reply.
+                //
+                // `!isActive` as well as the exception's type: Stop closes
+                // the connection (see closedOnCancel), so the stream can
+                // end in the IOException that close causes rather than in
+                // a CancellationException, and that is no lost connection.
+                if (e is CancellationException || !isActive) {
+                    val last = chatLog.last()
+                    if (last.first == who && last.second.isEmpty()) chatLog = chatLog.dropLast(1)
+                    if (e is CancellationException) throw e
+                    return@launch
+                }
                 val last = chatLog.last()
                 val soFar = if (last.first == who) last.second else ""
                 Log.w("PortalChat", "chat request failed", e)
@@ -1090,8 +1114,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to chatFailureText(e, networkJustChanged))
             } finally {
                 busy = false
+                replyJob = null
             }
         }
+    }
+
+    /** Stops the reply being streamed; see the cancellation path in [send]. */
+    fun stopReply() {
+        replyJob?.cancel()
     }
 
     fun pair() {
@@ -1510,7 +1540,11 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 singleLine = true,
                 enabled = localPort != null && !busy,
             )
-            Button(onClick = { send() }, enabled = canSend) { Text("Send") }
+            if (replyJob != null) {
+                Button(onClick = { stopReply() }) { Text("Stop") }
+            } else {
+                Button(onClick = { send() }, enabled = canSend) { Text("Send") }
+            }
         }
     }
 
@@ -2222,24 +2256,52 @@ private fun askOllamaChatStream(
         .put("think", false)
         .put("options", JSONObject().put("num_predict", 500))
         .toString()
-    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    conn.closedOnCancel {
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
 
-    val code = conn.responseCode
-    if (code !in 200..299) {
-        val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-        throw RuntimeException("HTTP $code: $text")
-    }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+            throw RuntimeException("HTTP $code: $text")
+        }
 
-    conn.inputStream.bufferedReader().useLines { lines ->
-        for (line in lines) {
-            if (line.isBlank()) continue
-            val obj = JSONObject(line)
-            val fragment = obj.optJSONObject("message")?.contentText() ?: ""
-            if (fragment.isNotEmpty()) emit(fragment)
-            if (obj.optBoolean("done", false)) break
+        conn.inputStream.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (line.isBlank()) continue
+                val obj = JSONObject(line)
+                val fragment = obj.optJSONObject("message")?.contentText() ?: ""
+                if (fragment.isNotEmpty()) emit(fragment)
+                if (obj.optBoolean("done", false)) break
+            }
         }
     }
 }.flowOn(Dispatchers.IO)
+
+/**
+ * Runs [block], a blocking exchange on this connection, and closes the
+ * connection the moment the calling coroutine is cancelled (Stop).
+ *
+ * Cancelling alone is not enough: [block] sits in a blocking read, which a
+ * coroutine cancel cannot interrupt. That read only ends at the next
+ * fragment, or never while the server is still loading the model (the
+ * first fragment can take ~40 s then). Closing the connection from another
+ * thread ends the read at once, and the server sees the client go, so it
+ * stops generating too.
+ */
+private suspend fun <T> HttpURLConnection.closedOnCancel(block: suspend () -> T): T = coroutineScope {
+    val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            disconnect()
+        }
+    }
+    try {
+        block()
+    } finally {
+        closer.cancel()
+    }
+}
 
 /**
  * The `messages` array both chat APIs take: system prompt, then the earlier
@@ -2300,24 +2362,26 @@ private fun askLemonadeChatStream(
         .put("reasoning_effort", "none")
         .put("max_tokens", 500)
         .toString()
-    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    conn.closedOnCancel {
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
 
-    val code = conn.responseCode
-    if (code !in 200..299) {
-        val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-        throw RuntimeException("HTTP $code: $text")
-    }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+            throw RuntimeException("HTTP $code: $text")
+        }
 
-    conn.inputStream.bufferedReader().useLines { lines ->
-        for (line in lines) {
-            if (!line.startsWith("data:")) continue
-            val data = line.removePrefix("data:").trim()
-            if (data == "[DONE]") break
-            val obj = JSONObject(data)
-            obj.optJSONObject("error")?.let { throw RuntimeException(it.optString("message", it.toString())) }
-            val fragment = obj.optJSONArray("choices")?.optJSONObject(0)
-                ?.optJSONObject("delta")?.contentText() ?: ""
-            if (fragment.isNotEmpty()) emit(fragment)
+        conn.inputStream.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (!line.startsWith("data:")) continue
+                val data = line.removePrefix("data:").trim()
+                if (data == "[DONE]") break
+                val obj = JSONObject(data)
+                obj.optJSONObject("error")?.let { throw RuntimeException(it.optString("message", it.toString())) }
+                val fragment = obj.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("delta")?.contentText() ?: ""
+                if (fragment.isNotEmpty()) emit(fragment)
+            }
         }
     }
 }.flowOn(Dispatchers.IO)
