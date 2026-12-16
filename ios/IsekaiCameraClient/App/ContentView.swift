@@ -435,7 +435,7 @@ private struct KeyHistorySection: View {
                         again = ""
                     }
                     .disabled(model.isBusyWithKeyHistory || password.isEmpty || again.isEmpty)
-                } else if view.keyed {
+                } else if view.held {
                     SecureField("Password", text: $password)
                     Button("Check password") {
                         model.checkOwnKeyHistoryPassword(password)

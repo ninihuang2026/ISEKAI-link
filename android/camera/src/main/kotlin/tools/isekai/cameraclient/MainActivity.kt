@@ -238,6 +238,9 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
         if (confirmReset && !connected) {
             // `null` until the history has been read: then it is not known
             // whether one was issued, and the warning says so.
+            // Issued somewhere, not only held here: a key rotated to, or a
+            // history this phone cannot read, is still a history the reset
+            // throws away (#533 review).
             val issued = keyHistory?.let { it.keyed && !it.unissued }
             AlertDialog(
                 onDismissRequest = { confirmReset = false },
@@ -422,7 +425,7 @@ private fun KeyHistorySection(model: ViewerModel) {
             },
             enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
         ) { Text("Issue key history") }
-    } else if (current.keyed) {
+    } else if (current.held) {
         PasswordField("Password", password) { password = it }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
