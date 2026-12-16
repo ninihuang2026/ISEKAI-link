@@ -478,8 +478,9 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
 
 P4c-2 は 2 つに分けた（2026-12-12 決定）。`<key>` ファイルの入れ替えと旧鍵の削除、
 CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず、入口を作っても必ず失敗する）。
-無人の Endpoint が応答を取り逃したときは、`key_history` を読めない（§8.1.4 は Auth0 だけ）
-ので「確認待ち」の状態で両方の鍵を保ち、owner の操作を待つ。
+無人の Endpoint が応答を取り逃したときは、`key_history` を読めない（§8.12.5 は Auth0 だけ）
+ので「確認待ち」の状態で両方の鍵を保ち、owner の操作を待つ（P6b の後、#500 で、どちらの鍵で
+トークンを更新できるかで確かめるように変えた）。
 
 **P4c-2a で入れたもの**（`isekai-p2p-core`）:
 
@@ -525,8 +526,11 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
     1 度だけ。**頼む前に状態を `Unconfirmed` と書く** — 要求の途中や、Identity が切り替えてから
     記録するまでの間にプロセスが終わっても、次は頼み直さずに `key_history` で確かめる。
   - 応答の取り逃し（`RotateAnswer::Lost`）は、**送り直さず** `current_key`（§8.12.5）で確かめる。
-    新しい鍵なら `Rotated`、古い鍵なら `Published` に戻して次の呼び出しで頼み直す。読めなければ
-    `Unconfirmed` のまま両方の鍵を保つ（無人の Endpoint）。
+    新しい鍵なら `Rotated`、古い鍵なら `Published` に戻して次の呼び出しで頼み直す。分からなければ
+    `Unconfirmed` のまま両方の鍵を保つ。**答えを失ったその呼び出しで古い鍵と読めても、まだ
+    `Published` に戻さない**（#500 のレビュー）。時間切れの要求が Identity でまだ通る途中かも
+    しれず、戻して旧鍵の PoP で頼み直すと、その間に切り替わったら旧鍵が退役していて二度と通らない。
+    次の呼び出しで読み直す。新しい鍵と読めたら、その場で `Rotated`。
   - `discard_old_after` は応答の `pop_accepted_until`（受け取った時点で RFC 3339 として読み、
     読めなければ今から `OLD_KEY_GRACE`）。`key_history` で確かめたときは今から
     `OLD_KEY_GRACE`（1 時間。トークンの寿命は最長 900 秒）。
@@ -799,10 +803,10 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
     （レビューで追加）。`4xx` だけが「切り替わっていない」。
   - 証明書を出さない Proxy（`certificate_parameters` が無い）には、attestation 無しで渡す
     （同）。渡さないと `Signed` のまま進まず、次の回転も始められない。
-  - §8.12.5 は Auth0 だけ。Enrollment Key の Endpoint は `CannotLook` で、答えを失うと
-    `Unconfirmed` のまま進まない。**所有者が `--enroll` 無しでサインインして
-    `portal-server --key-log send` すると、鍵の履歴だけを読んで決着させる**
-    （`settle_unconfirmed`。回転は送らない。同）。
+  - §8.12.5 は Auth0 だけ。Enrollment Key の Endpoint は答えを失うと `Unconfirmed` のまま
+    進まなかった。**所有者が `--enroll` 無しでサインインして `portal-server --key-log send`
+    すると、鍵の履歴だけを読んで決着させる**（`settle_unconfirmed`。回転は送らない。同）。
+    その間の起動は旧鍵で更新して `401` で止まった（#500。下の「#500 で直したもの」）。
   - **回転の答えのトークンは捨てる**。起動はいつも `cfg.narrowing` で自分のトークンを取る。
 - **鍵の入れ替え**（`put_rotated_key_in_place`）: `discard_old_after` を過ぎてから、ID ファイルを
   先に（無ければ書く。別の ID なら拒む）、次に新しい鍵を鍵ファイルへ原子的に書き（旧鍵は
@@ -816,10 +820,127 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   `pop_accepted_until` 前後の再起動と鍵の入れ替え、2 回目の回転での `429`、
   Enrollment Key（`ephemeral: false`）での切り替え。initiator は ML-DSA-65 の頭に固定した。
   **見つかった不具合は #497 だけ**: `--enroll` の Endpoint は回転した後に起動できなかった
-  （登録の経路と同じく、最初の鍵でなければ enrol を飛ばして更新する、で直した）。
-  答えを失ったときの決着、`429` の後の通過、camera-server はまだ試していない。
-- **外の道具で回した Endpoint**（回転のファイルが無いのに、Proxy の頭が ML-DSA）は、まだ
-  `400 attestation-invalid` で起動しない。鍵ファイルを新しい鍵にすれば起動する。
+  （登録の経路と同じく、最初の鍵でなければ enrol を飛ばして更新する、で直した。#498）。
+- **テストベッドで確かめた（2026-12-14、main 72230f3）**: #498 の後、`--enroll` の Endpoint は
+  回転の後の起動・鍵の入れ替えの後とも `ready`。`429` で断られた回転は 1 時間後に通った。
+  Identity の答えを途中で落とす中継で、Auth0 の Endpoint は同じ起動で鍵の履歴を読んで決着した。
+  **`--enroll` の Endpoint は、Identity が切り替えたのに旧鍵で更新して `401
+  pop-signature-invalid` で起動しなかった**（#500）。所有者の `--key-log send` の後は起動した。
+  camera-server はまだ試していない。
+- **#500 で直したもの**: Enrollment Key の Endpoint は、鍵の履歴の代わりに**どちらの鍵で
+  トークンを更新できるか**で確かめる（`config::key_that_renews`）。更新（§8.2.2 / §8.2.3）は
+  Identity が今の鍵とするものの PoP しか受けない（`pop_accepted_until` は旧鍵に結びついた
+  発行済みトークンの話で、新しい更新ではない）ので、新しい鍵で通れば切り替わった、旧鍵で
+  通れば切り替わっていない（答えを失ったその起動では、上のとおり次の起動まで決めない）。新しい鍵を先に試す（答えを失うのはたいてい、通った回転の返事を
+  失ったとき）。どちらも通らなければ分からないまま（`Failed`）で、次の起動で試す。拒否の
+  理由は読まない（`pop-signature-invalid` は持っていない鍵以外にも返る）。
+  `RotationCarriers::current_key` は新しい鍵を受け取る。
+- **外の道具で回した Endpoint**（回転のファイルが無いのに、Proxy の頭が ML-DSA）は、
+  `400 attestation-invalid` で起動しない。鍵ファイルを新しい鍵にすれば起動する。この端末には
+  新しい鍵が無いので自動では直せない。**証明書の発行でこの拒否を受けたら、署名した鍵
+  （`alg` と thumbprint）と直し方（鍵ファイルに新しい鍵、横に ID ファイル）をエラーに書く**
+  （`CertificateError::AttestationRefused`。分類は Proxy の答えのまま）。
+
+**P6c initiator の鍵の回転（portal-client。2026-12-14）**:
+
+- **target と同じ部品・同じ順序で回す。** 鍵の履歴、封印した次の鍵、状態機械、Proxy →
+  Identity の順は向きに依らない。initiator の履歴も **Proxy へ渡す**（`POST /v1/peer/key-log`
+  は認証のみで、target に限らない。Proxy 仕様 §8.6.6）。後で target が initiator をピン留め
+  するとき、履歴を受け取る経路は Proxy が接続のときに渡す形（`video_key_log` の逆向き）が
+  自然で、Proxy を飛ばす作りは作り直しになる。
+- **証明書鍵は省略できる引数にした**（`carry_rotation_on(cfg, key, Option<&Path>)`、
+  `LiveCarriers::new(cfg, Option<String>)`）。initiator は証明書を持たない（Proxy が発行する
+  のは target のリスナーの証明書だけ。§8.6.2）ので省略し、履歴は attestation 無しで渡る。
+  省略したのに Proxy が有効な証明書を持っていれば、何も渡さず `Failed`（新しい鍵は持って
+  いない鍵を保証しない）。initiator 専用の関数は作らない: クライアント証明書が入ったら、
+  その鍵を渡すだけで target と同じ経路になる。
+- **`--key-log` を portal-core（`key_log`）へ移し、portal-server と portal-client で共有した。**
+  portal-client は `--key-log` を単独で走らせ、使わない引数は名前を挙げて断る。`--agent`
+  は断る（鍵は使い捨てで書かれず、履歴が無い）。
+- **portal-client の「次の起動」は、接続する実行**（`--agent` 以外で、設定を作った直後）。
+  回転を進める。転送する実行（`--map`）は横で履歴を渡し、**seq 1 が未発行の間は毎回 1 行で
+  案内する**（ペアリングだけの実行は渡している途中で終わり、終了も待たされるので渡さない）。
+- **同じ鍵の複数のプロセス**（クライアントはサービスごとに起動しうる）: `carry_rotation_on` は
+  回転のファイルの横のロック（`<key>.rotation.json.lock`）を持ってから進める。同時に起動した
+  2 つが両方 Identity へ回転を送ると、後のほうは退いた鍵での署名になり拒否と読まれるため。
+  既に動いている実行は古い鍵のままで、Identity が切り替えた後は更新できず止まる（再起動）。
+- `--key-log init` / `send` を `--enroll` で走らせたときも enrolment の枠を返す（portal-server も）。
+- `key_log` は portal-core の `key-log` 機能の後ろに置いた（モバイルの FFI が端末の
+  パスワード読み取りを取り込まないように）。今は initiator の
+  鍵を検査する者がいないが、履歴が守るのは seq 1 を出した時点から後だけなので、target が
+  initiator をピン留めし始める前に出しておく必要がある。
+- camera-client（GUI）: 鍵の履歴の画面を camera-ui（`key_log::KeyLogPanel`）へ移し、
+  camera-server と共有した。画面は押されたもの（`Action`）を返すだけで、設定はアプリが渡す
+  （発行と再送だけが要る）。camera-client の「次の起動」は接続: 接続の前に
+  `carry_rotation_on(cfg, key, None)`。開いたままの制御プレーンは開いた鍵の thumbprint を
+  覚え、使う鍵と違えばどのタスクが取っても開き直す（回転より前に始まった一覧の取得が古い鍵で
+  開き直すのを防ぐ。レビューで変更）。画面のボタンは鍵を読むだけで作らない（同）。
+  接続できたら横で履歴を渡す（未発行ならログに 1 行）。履歴の画面は *Connect* の下の
+  折りたたみ。
+- モバイルは後（P8）。
+
+**ML-DSA-65 での新規登録（Identity 仕様 §4.5 段階 1。2026-12-15）**:
+
+- **今は選べるようにし、既定は ES256 のまま（決定）。** 本番の Identity は `ES256` しか受けず
+  （既定を変えると新規登録がすべて `key-algorithm-not-allowed` になる）、0.10.9 までの
+  クライアントは ML-DSA の鍵を検証できない（検証は P6a から）。「検証は生成より先に配る」。
+  **既定を ML-DSA-65 に変えるのは別の PR**: 本番の Identity・Proxy が受け、0.11.0 が行き
+  渡ってから。camera アプリの GUI の選択もそのとき（今回は CLI だけ）。
+- 「最初の鍵は EC」の前提を外した: `EndpointIdentity::first` は EC と ML-DSA の両方を取り、
+  `is_first_key` は鍵の thumbprint から導いた ID と比べる（登録するか更新だけかの分かれ目。
+  #498）。seq 1 の起点（`prev_jwk`）も ML-DSA でよい（`Statement::sign` の `origin` は
+  `&dyn EndpointSigner`）。仕様は起点を EC に限っていない（例が EC なだけ）。**Proxy と
+  Identity の実装が ML-DSA の起点を受けるかはテストベッドで確かめる。**
+- `load_or_generate_endpoint_with(path, KeyAlg)`。**ML-DSA の鍵は ID ファイル無しでは作らない**
+  （書けなければ鍵を消して失敗）。ID ファイルの無い ML-DSA の鍵は、**横に鍵の履歴も回転の
+  ファイルも無ければ最初の鍵として読む**（回転には両方が要り、履歴は残る）。同時に起動して
+  鍵を作り損ねた側や、鍵と ID の間で止まった起動が、これで自分で直る（レビューで変更）。
+  履歴があれば読まず、エラーに「最初の鍵なら ID はこれ」と出す。
+- portal-server / portal-client の `--key-alg es256|ml-dsa-65`（`portal_core::endpoint_key`）。
+  新しい鍵にだけ効き、別の種類の**最初の鍵**が既にあれば断る（回転は `--key-log`）。回転で
+  移った鍵は同じ Endpoint なので照らさない（`--key-alg es256` のままのサービスが回転の後も
+  起動する。レビューで変更）。作った後に照らすので、同時に起動した別のプロセスが別の種類で
+  作った鍵も断る。断るときの案内は向きで変える（#508）: ES256 → ML-DSA-65 は回転を勧め、
+  ML-DSA-65 → ES256 は戻る道が無い（次の鍵はいつも ML-DSA-65 で封印され、Identity は ES256 へ
+  回転しない）ので、ES256 の鍵は新しい Endpoint だと言う。前は両方向で回転を勧めていた。
+- **テストベッドで確かめた（2026-12-15、main 724a1bf、Identity `ENDPOINT_KEY_ALGS=ES256,ML-DSA-65`）**:
+  - `--key-alg ml-dsa-65` の portal-server（M1）は登録して `ready`。鍵ファイルは
+    `{"alg":"ML-DSA-65",…}` で `.id` がある。Identity の `key_alg` も ML-DSA-65。
+  - **ML-DSA の起点の seq 1 を Proxy と Identity の両方が受け取った**（`prev_jwk` と `new_jwk` が
+    どちらも AKP ML-DSA-65）。
+  - portal-client: ES256 の CE は seq 1 の前に M1 の ML-DSA-65 の鍵へ seq 0 で固定し、後で
+    seq 1 へ進んだ。`--key-alg ml-dsa-65` の CM は ML-DSA-65 で登録し、ペアリングで seq 1 を
+    受け取り、自分の `--key-log init` も通った。どちらも転送し、直接経路へ移った。
+  - 見つかったのは #508 だけ（`--key-alg es256` を ML-DSA-65 の鍵に向けたときの案内が、届かない
+    回転を勧めていた。コードを読んで判明し、回転は試していない）。panic は無し。`--agent` の鍵にも
+  効く。`--key-log` と一緒には使えない。ML-DSA-87 は作らない。SDK（`isekai-sdk`）には
+  まだ出していない（独自の版の線なので、出すときに版を上げる）。
+- **テストベッドで確かめた（2026-12-14、main c57bc6f）**:
+  - portal-client（C1、回転済みの Auth0 target R12 へ接続）: `--key-log init`（登録前は
+    渡せず保存、登録後の `send` で両方が seq 1 を受け取った）→ 接続 → `rotate` → 次の接続で
+    同じ実行のうちに Proxy が seq 2 を受け取り、Identity の `keys/rotate` は 1 回、ML-DSA-65 で
+    接続 → `pop_accepted_until`（15 分）後の実行で鍵ファイルが ML-DSA-65 に入れ替わり、回転の
+    ファイルが消えた → その後も接続。
+  - 同じ鍵の portal-client 2 つを 3 ms 差で起動（C2）: 片方がロックを約 0.3 秒待ち、相手の
+    進めた状態を読んで「done」。何も送らず、Identity の `keys/rotate` は 1 回。どちらも転送した。
+  - #503 の文言: 外の道具で回した T9 は、署名した鍵（ES256 と thumbprint。鍵ファイルの
+    公開鍵から別に計算した値と一致）と直し方を出して止まった。
+  - **試していないこと**: T9 を案内どおり（頭の鍵を鍵ファイルへ）直すこと、自分の回転の
+    途中で attestation を拒否されたときの文言（意図して起こしにくい）、camera-server の回転。
+  - ログ: 接続のたびの `H3_NO_ERROR`（WARN、以前から）。回転の頃から動いていた
+    portal-client を止めたときの `msquic still had live handles after 5s`（WARN）は、
+    テストベッドの以前の記録にもあり、今回の変更によるものではないと見ている（原因は未確認）。
+    panic は無し。
+
+**initiator のピン留め（将来）に向けて、仕様で決まっていないこと**（P6c の外）:
+
+- クライアント証明書を誰がどう発行するか。今の Proxy が発行するのは target の映像用
+  リスナーの証明書だけ（§8.6.2）。
+- attestation が何に対する署名か。今は `hostname` と SPKI に対する署名で、クライアント
+  証明書には hostname が無い。何を名前にするか（Endpoint ID など）。
+- target が initiator の鍵の履歴をどこで受け取るか（Proxy の接続の応答か、P7 の直接受け取りか）。
+- `--agent` の使い捨て Endpoint は履歴を持たないので、ピン留めの対象にならない。その接続を
+  どう扱うか（Grant の側で区別するなど）。
 
 ### P7 相手 Endpoint からの直接受け取り
 
@@ -832,6 +953,125 @@ desktop（`portal-client` / `camera-*`）、Android（LMChat / Companion）、iO
 パスワードの入力（seq 1 と回転のときだけ）、seq 1 未発行の表示、再ペアリングの案内、
 封印ファイルの書き出し、QR の読み取り（P3）。方法 2 の owner 端末（D8）。
 P3・P4・P6 と並行して進める。
+
+**分け方（2026-12-15 決定）**: P8a（保存と照合の土台）→ P8b（起動中のアプリでの Identity との
+定期照合、分岐したときの再ペアリングの案内）→ P8c（モバイル自身の鍵の履歴: パスワード、seq 1、
+封印ファイルの書き出し、回転。保存した Endpoint ID（P1b）もここで）。保存先は**アプリ専用の
+ディレクトリ**、iOS は**各 PR で Android と一緒に**変える（決定）。ML-DSA での新規登録をアプリで
+選べるようにするのは、既定を変えるときにまとめる。
+
+**保存先は既にあった**: Android の 2 つのアプリ（`IsekaiApplication` / `PortalApplication`）は
+`XDG_CONFIG_HOME` を `filesDir` に向けており、iOS の `config_dir()` は
+`Library/Application Support`。どちらもデスクトップと同じ `config_dir()` で届くので、FFI に
+保存先を渡すフィールドは要らない（Kotlin・Swift の FFI の面は変わらない）。足りなかったのは
+使う側だった。
+
+**P8a で入れたもの**:
+
+- **camera の FFI（`isekai-client-ffi::connect`）**: `AttestedPeer::from_connection`（保存なし）を
+  `camera_core::check_peer` と `paired::store()`（`camera-peers.json`）に替えた。
+  `camera-client` と同じく、相手の鍵の履歴を適用・保存し、固定済みの相手が言明なしで来れば
+  断る。断りは `ClientError::WrongPeer`（再試行では直らず、再ペアリングが出口、という既存の
+  意味に合う。アプリはこれを再試行しない）。**ただし記録が読めないとき（`PinRefused::Store`）は
+  `Connect`**: 相手のことではなく、再ペアリングでも直らない。capability で使う人を、できない
+  再ペアリングへ送らない（レビューで変更）。前は接続ごとに何も残らなかった。
+- **camera の FFI（`pair_with_code`）**: ペアリングを記録した後、Identity から履歴を取る
+  （`paired::cross_check`）。一覧の再取得と並行に行い、ペアリングは遅い方だけを待つ。
+- **portal の FFI（`connect`）**: `portal_core::session::peer_store()`（`portal-peers.json`）を
+  渡す（前は `None`）。照合での断りは新しい **`PortalError::PairAgain`**（記録が読めないときは
+  `Connect`）。アプリは再試行をやめる: チャット画面は `GiveUp` で「サーバとペアリングし直して」と
+  出し、`ShareService` は `Stuck` にして `paired_endpoint` が書き直される（再ペアリング）まで
+  待つ。前は他の失敗と同じく、間隔を空けて永遠に繋ぎ直していた（レビューで追加。P8b から前倒し）。
+- **アプリが前にしたペアリングを数える**: これまでの portal のアプリのペアリングは Kotlin の
+  `paired_endpoint` にしか無い。`connect` は `expected_endpoint` の相手に**記録がまったく無い
+  ときだけ**ペアリングとして記録する（`adopt_earlier_pairing`）。「paired」の記録が無いと、
+  分岐を記録できず照合の対象にもならない。記録が既にあれば触らない（`remember_pairing` は
+  記録をやり直すので、ピンや分岐を消してしまう）。（レビューで追加）
+- **portal の FFI（`pair_with_code`）**: ペアリングを記録し、Identity から履歴を取る。
+  `portal-client --pair` と同じ処理を `portal_core::session::remember_pairing` にまとめ、
+  両方から呼ぶ。どちらの失敗もペアリングを止めない。
+- **QR**: Android（`QrScanScreen`）と iOS（`QRScannerView`）が、読み取ったコードではなく
+  **読み取った内容そのもの**（`isekai://pair?code=…&ep=…`）を `pairWithCode` に渡す。P3 の
+  `ep` との照合がモバイルでも効く。`pairingCodeInScan` は「自分たちの QR か」の判定だけに使う。
+
+**P8b で入れたもの**:
+
+- **アプリが前面に来るたびに照合する**: デスクトップは一日中動くプロセスの中で
+  `keep_checking` を回すが、アプリにはその置き場所が無い。そこで FFI に一回きりの
+  **`check_key_histories`** を足した（camera は `ClientConfig`、portal は Identity の URL を取る）。
+  照合するのは**最後の照合から 1 日（`CHECK_EVERY`）以上たった相手だけ**なので、ほとんどの呼び出しは
+  何も送らない。照合で分かったこと（進んだ頭、分岐）はコアが保存し、分岐した相手への次の接続は
+  断られる。
+- 返すのは相手ごとの `KeyHistoryCheck { endpoint, pair_again, detail }`。`pair_again` は
+  **分岐が記録されたときだけ**（`CrossCheck::needs_pairing_again`。ペアリングしていない相手の
+  分岐は記録されず、何も断らない）。
+- **記録された分岐は毎回返す**（`cross_check::round_for_an_app`、`PeerStore::forked_peers`）。
+  分岐した相手は二度と照合の対象にならないので、照合の結果だけだと分岐は一度しか伝わらない。
+  その一度を、アプリは失いうる（答えの前に画面が消えた、状態の欄が上書きされた）。記録から
+  読み直すので、再ペアリングするまで前面に来るたびに伝わる（レビューで変更）。
+- **1 回の照合は 60 秒まで**（`APP_ROUND_DEADLINE`）。相手 1 つは既に 20 秒
+  （`ASK_TIMEOUT`）で切れるが、相手が多いと合計に上限が無かった。間に合わなかった相手は
+  次に回る（レビューで追加）。
+- 呼ぶ場所: Android の camera（`ViewerScreen` の `ON_RESUME`）と portal（`PortalScreen` の
+  `ON_RESUME`）。どちらも同意の画面の後ろにある。iOS は起動時（`prepare`）と前面に来たとき
+  （`willEnterForeground`）。起動時の `.task` は同意の画面が出ていても走るので、
+  `PrivacyConsentStore.hasAgreed()` で確かめてから呼ぶ。
+- `pair_again` の相手があれば、状態の欄に「<名前> とペアリングし直して」と理由を出す。
+  `ShareService`（バックグラウンドの共有）からは呼ばない: 分岐した相手への接続は
+  `PairAgain` で止まり、再ペアリングを待つ（P8a）。
+
+**P8c の分け方（2026-12-15 決定）**: 鍵は**アプリ専用ディレクトリのファイルに移す**。P8c-1（鍵の
+ファイルと保存した ID、前の鍵の引き継ぎ、パスワードでの seq 1 の発行、封印ファイルの書き出し、
+Proxy への受け渡し）→ P8c-2（回転とその状態の表示）。
+
+**P8c-1 で入れたもの**:
+
+- **鍵はコアが持つファイルになった**: camera は `config_dir()/viewer-endpoint.pem`、portal は
+  `config_dir()/portal-endpoint.pem`。デスクトップと同じく、ID（`.id`）・鍵の履歴・封印した次の鍵が
+  隣に並ぶ。前は Kotlin・Swift が PEM を持ち（Android camera は `SecureStore`、portal は
+  `filesDir/endpoint_key.pem`、iOS は Keychain）、FFI の呼び出しごとに渡していた。それでは ID を
+  保存できず（P1b）、履歴も置けない。FFI の `endpoint_key_pem` 引数と
+  `generate_endpoint_key_pem` / `endpoint_id_of` は無くなった。
+- **`open_endpoint(legacy_pem)`**: アプリは起動時と鍵を使う操作の前に必ず呼ぶ。ファイルが無ければ、
+  前の鍵（`legacy_pem`）を移す（`isekai_p2p::adopt_endpoint_key`。同じ Endpoint のまま）か、
+  無ければ新しく作る。答えは `OpenedEndpoint { endpoint_id, made }`（`made` は登録が要る新しい
+  Endpoint。portal の `register` はこれで決める）。**移した後、アプリは前の写しを消す**: 回転の後は
+  退いた鍵で、もう一度移すと署名できない Endpoint が戻ってしまう。ファイルが既にあれば
+  `legacy_pem` は無視するので、何度呼んでも安全。
+- **鍵を作るのは `open_endpoint` だけ**: 他の FFI 関数（接続、ペアリング、履歴）は鍵を読むだけで、
+  無ければ「開いていない」と断る（`load_endpoint`）。他でも作っていたら、前の鍵を一時的に
+  読めなかったとき（最初のロック解除前の Keychain など）に新しい Endpoint ができ、次の起動では
+  ファイルがあるので前の鍵が捨てられる（レビューで変更）。
+- **引き継ぐとき、無い鍵の隣に残ったもの（ID、履歴など）は先に消す**: 残った ID は別の鍵のもので、
+  引き継いだ鍵と組み合わせると毎回断られ、しかも鍵はもうあるので引き継ぎは二度と試されない
+  （レビューで追加）。
+- **iOS ではバックアップに載せない**: Keychain の項目は `ThisDeviceOnly` だったが、Application
+  Support は既定で iCloud とコンピュータのバックアップに入る。アプリはディレクトリごと
+  `isExcludedFromBackup` にする。Android は `data_extraction_rules.xml` で既に全部を除外している
+  （レビューで追加）。
+- **portal で鍵を開けなかったら画面に出す**: 「Try again」と「Start as a new Endpoint」を出し、
+  開くまでペアリングさせない（レビューで追加）。**両方の portal アプリで**（#530）: 最初は Companion
+  の画面にしか無く、LocalLine では ID が空のまま Pair が押せず、理由も抜け道も出なかった。今は
+  共通の部品で、LocalLine では接続パネルが「Endpoint key could not be opened」になり、その下に出る。
+  「Start as a new Endpoint」は鍵ファイルと履歴を消すので、先に確かめる（camera の Reset と同じ、#522）。
+- **鍵の履歴のパネルも両方の portal アプリに**（#530）: P8c は両方を対象にしている。Companion は画面に、
+  LocalLine は画面がチャットなので ⋮ メニューの「Key history」からダイアログで出す。
+- **`forget_endpoint()`**: 「Reset Endpoint key」。鍵・ID・履歴・封印ファイル・回転の記録を消す
+  （`isekai_p2p::forget_endpoint`）。
+- **鍵の履歴の操作**（`isekai_p2p::key_continuity::app`。両 FFI が同じものを呼ぶ）:
+  `key_history`（状態。トークンがあれば、まだ受け取っていない運び手に先に渡す）、
+  `issue_key_history(password, again)`（2 回の入力が違えば断る。強さを確かめ、seq 1 を発行し、
+  次の鍵を封印する。約 1 秒かかるように調整）、`check_key_history_password`、
+  `export_sealed_next_key(dest)`、`send_key_history_again`（断った運び手にも送り直す）。
+  パスワードは FFI の中で `Zeroizing` に包む。
+- **鍵のファイルを読むのは、ネットワークを使わない断りの後**: portal の `pair_with_code` /
+  `connect` の既存テストは、ネットワークに出る前に断られることを確かめる。その手前で鍵を読むと、
+  テストが開発機の設定ディレクトリに鍵を作ってしまう。
+- **アプリの画面**: Android の camera・portal、iOS の camera に「Key history」の欄。状態、未発行なら
+  パスワード 2 つと「Issue」、発行済みなら「Check password」と封印ファイルの保存（Android は
+  システムのファイル選択、iOS は共有シート）、運び手が断ったら「Send again」。履歴は起動時・
+  発行後・接続できたとき（portal はサインインしたとき）に読み直し、そのとき受け渡しも行う。
+  オフラインで発行した履歴は、次にサインインして読み直したときに渡る。
 
 ## 5. 設計の要点
 

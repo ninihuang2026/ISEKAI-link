@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointSigner, EndpointSigningKey};
+use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointSigner, EndpointSigningKey, KeyAlg};
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::Narrowing;
 use isekai_p2p_core::identity::{
@@ -18,6 +18,7 @@ use isekai_p2p_core::identity::{
 };
 use isekai_p2p_core::outcome::{Missing, Outcome, Reading};
 use isekai_p2p_core::proxy::{ControlPlaneTransport, ProxyClient};
+use isekai_p2p_core::seal::NextKey;
 use isekai_p2p_core::transport::MasqueH3Transport;
 
 use crate::auth::{Credential, Enrollment};
@@ -84,8 +85,76 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
     key_path.with_file_name(name)
 }
 
+/// Put a key that was kept elsewhere -- an app's keychain, before key
+/// continuity P8c -- at `path`, and load the Endpoint it is.
+///
+/// **Only where there is no key yet**: one already at `path` is the Endpoint,
+/// and is loaded as it is, whatever `pem` says. That is what makes this safe
+/// to call on every start with whatever the old store still holds -- and why
+/// the old copy should be removed once this has succeeded: after the key at
+/// `path` is rotated, the old one is a key Identity has retired, and adopting
+/// it again (the file lost) would bring back an Endpoint that cannot sign.
+///
+/// `pem` is an EC P-256 key as PKCS#8 PEM -- every key an app kept before
+/// this -- and is the Endpoint's first, so its ID is derived and stored
+/// beside it.
+pub fn adopt_endpoint_key(path: &Path, pem: &str) -> anyhow::Result<EndpointIdentity> {
+    if !path.exists() {
+        isekai_p2p_core::endpoint::EndpointKey::from_pkcs8_pem(pem)
+            .context("the key to adopt is not an EC P-256 PKCS#8 PEM")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create {}", dir.display()))?;
+        }
+        // **Whatever is beside a missing key belongs to a key that is gone.**
+        // An ID left there would name the adopted key's Endpoint after the
+        // old one, and every later start would refuse the pair -- with the
+        // key now there, adopting would never be tried again.
+        remove_beside(path)?;
+        // Another start may have made one meanwhile; then that one stays.
+        crate::secret::create_secret(path, pem.as_bytes())?;
+    }
+    load_or_generate_endpoint(path)
+}
+
+/// Remove the Endpoint key at `path` and everything kept beside it -- its
+/// ID, its key history, its sealed next key, a rotation -- so that the next
+/// start makes a new Endpoint. What "reset" in an app does.
+///
+/// **There is no undoing this**: the Endpoint those files were is gone from
+/// this device, and anything paired with it has to pair with the new one. A
+/// file that is not there is not an error.
+pub fn forget_endpoint(path: &Path) -> anyhow::Result<()> {
+    remove_beside(path)?;
+    remove_if_there(path)
+}
+
+/// Remove what is kept beside the key at `path` -- its ID, key history,
+/// sealed next key and rotation -- but not the key.
+fn remove_beside(path: &Path) -> anyhow::Result<()> {
+    let kept = crate::key_continuity::KeyContinuity::beside(path);
+    for file in [
+        kept.log_path(),
+        kept.next_key_path(),
+        kept.rotation_path(),
+        &endpoint_id_path(path),
+    ] {
+        remove_if_there(file)?;
+    }
+    Ok(())
+}
+
+fn remove_if_there(file: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("failed to remove {}", file.display())),
+    }
+}
+
 /// Load the Endpoint whose key is at `path`, generating and persisting one
-/// (EC P-256, PKCS#8 PEM) on first use.
+/// (EC P-256, PKCS#8 PEM) on first use. [`load_or_generate_endpoint_with`]
+/// makes another kind.
 ///
 /// **With the keys a rotation under way says sign what**
 /// ([`crate::key_continuity::KeyContinuity::with_active_keys`]): once the
@@ -101,7 +170,31 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
 /// long-lived material that must never leave the Endpoint; the ID is not
 /// secret, and is written the same way so that it is never half there.
 pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
-    Ok(with_active_keys(path, load_or_generate_as_filed(path)?))
+    load_or_generate_endpoint_with(path, KeyAlg::Es256)
+}
+
+/// [`load_or_generate_endpoint`], generating a key of the algorithm `alg`
+/// when there is none: ES256, or ML-DSA-65 (Identity spec §4.5, stage 1).
+///
+/// **`alg` says what a new key is, and nothing about a key that is there**,
+/// which is loaded whatever it is: a key rotated from ES256 to ML-DSA-65 is
+/// the same Endpoint. A caller that wants a mismatch refused compares
+/// [`EndpointSigningKey::alg`] itself.
+///
+/// **An ML-DSA-65 key is not made without its ID stored.** An EC first key
+/// can be told from a key rotated to, so its ID is derived again when the
+/// file cannot be written; an ML-DSA one only while no key history is beside
+/// it (`first_of`), and once one is, a key whose ID file is missing would not
+/// load. So if the ID cannot be written the new key is removed again, and
+/// this fails.
+pub fn load_or_generate_endpoint_with(
+    path: &Path,
+    alg: KeyAlg,
+) -> anyhow::Result<EndpointIdentity> {
+    Ok(with_active_keys(
+        path,
+        load_or_generate_as_filed(path, alg)?,
+    ))
 }
 
 /// The Endpoint `path` and the ID beside it make, with the keys the rotation
@@ -129,7 +222,7 @@ fn with_active_keys(path: &Path, endpoint: EndpointIdentity) -> EndpointIdentity
     }
 }
 
-fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
+fn load_or_generate_as_filed(path: &Path, alg: KeyAlg) -> anyhow::Result<EndpointIdentity> {
     let id_path = endpoint_id_path(path);
     if !path.exists() {
         // **Whatever ID is there belongs to a key that is gone.** Keeping it
@@ -156,7 +249,7 @@ fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
                 }
             }
         }
-        let endpoint = EndpointIdentity::generate();
+        let endpoint = EndpointIdentity::generate_with(alg)?;
         let pem = endpoint.key().to_key_file()?;
         // **Created only if still absent.** Two first starts on one path
         // would otherwise each write a key and then an ID, and could leave
@@ -165,7 +258,20 @@ fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
         let created = crate::secret::create_secret(path, pem.as_bytes())
             .with_context(|| format!("failed to write key at {}", path.display()))?;
         if created {
-            store_derived_id(&id_path, &endpoint);
+            if endpoint.key().as_ec().is_some() {
+                store_derived_id(&id_path, &endpoint);
+            } else if let Err(e) = write_endpoint_id(&id_path, endpoint.endpoint_id()) {
+                // Nothing has used the key yet: no Endpoint is lost.
+                let _ = std::fs::remove_file(path);
+                return Err(e).with_context(|| {
+                    format!(
+                        "an {} key is not kept without its Endpoint ID, and the ID could not \
+                         be written at {}; the new key was removed again",
+                        endpoint.alg(),
+                        id_path.display()
+                    )
+                });
+            }
             return Ok(endpoint);
         }
     }
@@ -216,23 +322,39 @@ pub fn load_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
 }
 
 /// The Endpoint a key with no stored ID makes: one named by the key, which
-/// only a first key -- always EC -- can be. **An ML-DSA key without its ID
-/// is refused**: it was rotated to, so the name is not in it, and deriving
-/// one would be a different Endpoint that nothing has registered.
+/// only a first key can be.
+///
+/// **An EC key is always taken as the first**: nothing rotates to EC. An
+/// ML-DSA key may be the first (registered with it) or one rotated to, and
+/// only the files beside it tell: **with no key history and no rotation file
+/// beside it, it is the first**, since a rotation needs both and leaves the
+/// history behind. That is what lets a first ML-DSA key whose ID file was
+/// never written -- a start that lost a race to make the key, or stopped
+/// between writing the key and its ID -- load as the Endpoint it is.
+/// **With either file there, it is refused**: deriving a name from a key
+/// rotated to would be a different Endpoint that nothing has registered.
 fn first_of(
     key: EndpointSigningKey,
     key_path: &Path,
     id_path: &Path,
 ) -> anyhow::Result<EndpointIdentity> {
+    let kept = crate::key_continuity::KeyContinuity::beside(key_path);
     match key {
         EndpointSigningKey::Ec(key) => Ok(EndpointIdentity::first(key)),
+        other if !kept.log_path().exists() && !kept.rotation_path().exists() => {
+            Ok(EndpointIdentity::first(other))
+        }
         other => anyhow::bail!(
-            "the Endpoint key at {} is {}, a key rotated to, and the Endpoint ID that belongs \
-             with it is not at {}: an Endpoint's name cannot be derived from any key but its \
-             first. Put the ID file back beside the key",
+            "the Endpoint key at {} is {}, and the Endpoint ID that belongs with it is not at \
+             {}: with a key history beside it, it may be a key rotated to, and an Endpoint's \
+             name cannot be derived from any key but its first. Put the ID file back beside \
+             the key. (If this key is the Endpoint's first -- it was registered as {} -- its \
+             ID is {}.)",
             key_path.display(),
             other.alg(),
             id_path.display(),
+            other.alg(),
+            other.derive_endpoint_id(),
         ),
     }
 }
@@ -1085,18 +1207,33 @@ fn rotation_refusal(error: &IdentityError, sent: bool) -> RotateAnswer {
     }
 }
 
-/// §8.12.5: the key Identity holds as this Endpoint's current one, for a
-/// rotation whose answer was lost.
+/// The key Identity holds as this Endpoint's current one, for a rotation to
+/// `new` whose answer was lost.
 ///
-/// **Only the owner's sign-in may read it**, so an Endpoint authorized by an
-/// Enrollment Key cannot ([`CurrentKey::CannotLook`]).
-pub(crate) async fn current_endpoint_key(cfg: &P2pConfig) -> CurrentKey {
-    let Credential::Auth0 { token, source, .. } = &cfg.credential else {
-        return CurrentKey::CannotLook(
-            "Identity shows an Endpoint's keys only to its owner's sign-in (§8.12.5), and this \
-             Endpoint signs in with an Enrollment Key"
-                .to_owned(),
-        );
+/// - **The owner's sign-in reads it** (§8.12.5).
+/// - **An Enrollment Key cannot** -- §8.12.5 is Auth0 only -- **so the keys
+///   are asked instead** ([`key_that_renews`]): Identity renews a token only
+///   for PoP by the key it holds as current (#500).
+pub(crate) async fn current_endpoint_key(cfg: &P2pConfig, new: NextKey) -> CurrentKey {
+    let (token, source) = match &cfg.credential {
+        Credential::Auth0 { token, source, .. } => (token, source),
+        Credential::Enrollment(enrollment) => {
+            return if cfg.identity_http3 {
+                match MasqueH3Transport::connect(&cfg.identity_url) {
+                    Ok(transport) => {
+                        key_that_renews(&IdentityClient::new(transport), cfg, enrollment, new).await
+                    }
+                    Err(e) => CurrentKey::Failed(format!("{e:#}")),
+                }
+            } else {
+                match HttpsTransport::connect(&cfg.identity_url) {
+                    Ok(transport) => {
+                        key_that_renews(&IdentityClient::new(transport), cfg, enrollment, new).await
+                    }
+                    Err(e) => CurrentKey::Failed(format!("{e:#}")),
+                }
+            };
+        }
     };
     let auth0 = match source {
         Some(source) => match source.auth0_token().await {
@@ -1132,6 +1269,49 @@ pub(crate) async fn current_endpoint_key(cfg: &P2pConfig) -> CurrentKey {
         },
         Err(e) if matches!(e.status(), Some(401 | 403)) => CurrentKey::CannotLook(e.to_string()),
         Err(e) => CurrentKey::Failed(e.to_string()),
+    }
+}
+
+/// **Which of the two keys Identity renews a token for**: the one it holds as
+/// current, for an Endpoint that cannot read its key history (#500).
+///
+/// A renewal (§8.2.2 / §8.2.3, as [`refresh`] does it) takes PoP by the
+/// current key and no other -- `pop_accepted_until` covers the tokens already
+/// bound to a retired key, not new ones -- so a renewal **by `new`** that goes
+/// through is Identity saying it switched, and one **by the loaded key**
+/// (`cfg.endpoint`, the old key while the rotation is unconfirmed) that goes
+/// through is Identity saying it did not. `new` first: a lost answer usually
+/// means the rotation went through and its reply did not.
+///
+/// Neither, and nothing is known: [`CurrentKey::Failed`], to be tried again.
+/// The refusals are not read for their reason. Identity answers
+/// `pop-signature-invalid` for a key it does not hold and for much else, and
+/// only a yes says which key it holds.
+///
+/// The tokens are dropped. The start that asked issues its own, with the keys
+/// the answer leaves in use.
+async fn key_that_renews<T: ControlPlaneTransport>(
+    client: &IdentityClient<T>,
+    cfg: &P2pConfig,
+    enrollment: &Enrollment,
+    new: NextKey,
+) -> CurrentKey {
+    let mut by_new = cfg.clone();
+    by_new.endpoint =
+        match EndpointIdentity::new(cfg.endpoint.endpoint_id(), EndpointSigningKey::from(new)) {
+            Ok(endpoint) => endpoint,
+            Err(e) => return CurrentKey::Failed(format!("the key rotated to: {e}")),
+        };
+    let new_refused = match refresh(client, &by_new, enrollment).await {
+        Ok(_) => return CurrentKey::Thumbprint(by_new.endpoint.jkt()),
+        Err(e) => e,
+    };
+    match refresh(client, cfg, enrollment).await {
+        Ok(_) => CurrentKey::Thumbprint(cfg.endpoint.jkt()),
+        Err(old_refused) => CurrentKey::Failed(format!(
+            "Identity renewed a token for neither key, so which one it holds is not known yet: \
+             the new key: {new_refused}; the old key: {old_refused}"
+        )),
     }
 }
 
@@ -1211,9 +1391,41 @@ fn retry_delay(failures: u32) -> Duration {
 /// error a machine meets the first time it does. An Endpoint cannot follow:
 /// its id is derived from its keypair and the same key cannot be registered
 /// twice, so the answer is a new key registered under the organization.
+///
+/// **Not with a key the ID was not derived from** (#521) -- normally one the
+/// Endpoint rotated to. Then there is a likelier reading to rule out first:
+/// Identity still holds an earlier key of this Endpoint and has not switched
+/// to the one signing (a rotation that reached the Proxy and not Identity, or
+/// one made by another tool). Making a new key on the tenant reading would
+/// throw away an Endpoint that is fine, so that reading comes first and the
+/// tenant one after it -- a rotated Endpoint can meet a changed sign-in too.
+/// Nothing here claims a rotation it has not seen: a key copied beside
+/// another Endpoint's `.id` looks the same from here.
 fn pop_failure_advice(error: &IdentityError, cfg: &P2pConfig) -> Option<String> {
     if error.kind().as_deref() != Some("pop-signature-invalid") {
         return None;
+    }
+    if !cfg.endpoint.is_first_key() {
+        return Some(format!(
+            // Worded apart from the tenant advice below on purpose: the phone
+            // app matches that one's opening words to answer with a sign-in
+            // hint, which is not the first thing to check here.
+            "Identity did not accept the {} key {} signed with (thumbprint {}). That is not \
+             the key this Endpoint's ID was derived from -- normally because the Endpoint \
+             rotated to it -- so check first whether Identity has switched to it: see where \
+             the key history and its rotation stand (`--key-log status`, or the Key history \
+             panel). A rotation handed to the proxy and not yet to Identity is carried on at \
+             the next start if this program started it; one made by another tool has to be \
+             finished by that tool. Identity gives the same answer for an Endpoint it does not \
+             find in the tenant the Auth0 token names, so if Identity holds this key and you \
+             have signed in to another organization or a personal account since, the way on \
+             is a new key registered under the sign-in you mean. That is a new Endpoint, and \
+             everything paired with this one has to pair again, so rule out the rotation \
+             first",
+            cfg.endpoint.alg(),
+            cfg.endpoint.endpoint_id(),
+            cfg.endpoint.jkt(),
+        ));
     }
     Some(format!(
         "Identity could not verify {}. It answers this both for a bad signature and for an \
@@ -1607,6 +1819,40 @@ mod tests {
         assert!(!is_permanent(&other));
     }
 
+    /// **With a key rotated to, a new key is not the first advice** (#521):
+    /// the likelier cause is an Identity that has not switched to it yet, and
+    /// a new key would throw the Endpoint away. The tenant reading is still
+    /// given, after it -- a rotated Endpoint can meet a changed sign-in too.
+    #[test]
+    fn a_rotated_key_is_told_to_check_the_rotation_before_starting_over() {
+        let first = EndpointIdentity::generate();
+        let rotated = EndpointIdentity::new(
+            first.endpoint_id(),
+            isekai_p2p_core::endpoint::EndpointKey::generate(),
+        )
+        .unwrap();
+        assert!(!rotated.is_first_key());
+        let cfg = P2pConfig {
+            endpoint: rotated,
+            ..a_config()
+        };
+        let text = pop_failure_advice(&problem(401, "pop-signature-invalid"), &cfg)
+            .expect("this one is explained");
+        assert!(text.contains(first.endpoint_id()), "{text}");
+        assert!(text.contains(&cfg.endpoint.jkt()), "{text}");
+        assert!(text.contains("--key-log status"), "{text}");
+        let rotation = text.find("rotated to").expect("the rotation is named");
+        let tenant = text.find("tenant").expect("the tenant reading is kept");
+        let new_key = text.find("new key").expect("and its way on");
+        assert!(
+            rotation < tenant && tenant < new_key,
+            "rotation first: {text}"
+        );
+        assert!(text.ends_with("rule out the rotation first"), "{text}");
+        // What the phone app matches to answer with a sign-in hint instead.
+        assert!(!text.contains("Identity could not verify"), "{text}");
+    }
+
     /// Every other refusal is left as it came: this explains one message, it
     /// does not narrate them all.
     #[test]
@@ -1956,6 +2202,60 @@ mod tests {
         cleanup(&path);
     }
 
+    /// A new key can be ML-DSA-65, named by its own thumbprint and stored
+    /// with its ID. A key that is there is loaded whatever is asked for a new
+    /// one. Without its ID file it does not load -- it could be a key rotated
+    /// to -- and the refusal says what the ID would be if it is the first.
+    #[test]
+    fn a_new_key_can_be_ml_dsa_and_keeps_its_id() {
+        let path = scratch_key("ml-dsa-first");
+        let id_path = endpoint_id_path(&path);
+        let made = load_or_generate_endpoint_with(&path, KeyAlg::MlDsa65).unwrap();
+        assert_eq!(made.alg(), KeyAlg::MlDsa65);
+        assert!(made.is_first_key());
+        assert_eq!(
+            std::fs::read_to_string(&id_path).unwrap().trim(),
+            made.endpoint_id()
+        );
+
+        // Loaded as it is, by either call.
+        let again = load_or_generate_endpoint(&path).unwrap();
+        assert_eq!(again.endpoint_id(), made.endpoint_id());
+        assert_eq!(again.alg(), KeyAlg::MlDsa65);
+        assert_eq!(load_endpoint(&path).unwrap().jkt(), made.jkt());
+
+        // Its ID file never written -- a start that lost the race to make
+        // it, or stopped in between: with nothing beside it, it is the first
+        // key, and loads as the Endpoint it is. The start that may write
+        // stores the ID again.
+        std::fs::remove_file(&id_path).unwrap();
+        assert_eq!(
+            load_endpoint(&path).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        assert!(!id_path.exists(), "load_endpoint must not write");
+        assert_eq!(
+            load_or_generate_endpoint(&path).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&id_path).unwrap().trim(),
+            made.endpoint_id()
+        );
+
+        // With a key history beside it, it may be a key rotated to: refused,
+        // saying what the ID is if it is the first.
+        std::fs::remove_file(&id_path).unwrap();
+        let kept = crate::key_continuity::KeyContinuity::beside(&path);
+        std::fs::write(kept.log_path(), b"{}").unwrap();
+        let e = format!("{:#}", load_endpoint(&path).unwrap_err());
+        assert!(e.contains(made.endpoint_id()), "{e}");
+        assert!(e.contains("Put the ID file back"), "{e}");
+        let _ = std::fs::remove_file(kept.log_path());
+
+        cleanup(&path);
+    }
+
     /// An ID left behind by a key that was deleted would name the new key's
     /// Endpoint after the old one.
     #[test]
@@ -2240,9 +2540,112 @@ mod tests {
         }
     }
 
-    /// An ML-DSA key -- one rotated to -- is read with the ID beside it, and
-    /// signs for that name; without the ID it is refused, since no name can
-    /// be derived from it. Neither load writes anything.
+    /// Identity, played as holding one key: it renews a token only for PoP by
+    /// that key -- the ML-DSA one (`holds_new`), the EC one, or neither
+    /// (`None`). Told apart by the signature's size: ML-DSA-65's is 3,309
+    /// bytes, ES256's 64.
+    struct Holds {
+        holds_new: Option<bool>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ControlPlaneTransport for Holds {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            _headers: &[(String, String)],
+            body: Vec<u8>,
+        ) -> anyhow::Result<isekai_p2p_core::proxy::HttpResponse> {
+            let (status, body) = if path.ends_with("/challenge") {
+                (200, CHALLENGE.to_owned())
+            } else {
+                let sent: serde_json::Value = serde_json::from_slice(&body)?;
+                let by_new = sent["signature"].as_str().unwrap().len() > 1000;
+                self.asked.lock().unwrap().push(format!(
+                    "{method} {path} by {}",
+                    if by_new { "new" } else { "old" }
+                ));
+                if self.holds_new == Some(by_new) {
+                    (
+                        200,
+                        r#"{"endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
+                            "endpoint_id":"ep:x"}"#
+                            .to_owned(),
+                    )
+                } else {
+                    answer(401, "pop-signature-invalid")?
+                }
+            };
+            Ok(isekai_p2p_core::proxy::HttpResponse {
+                status,
+                body: body.into_bytes(),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// **An Endpoint that cannot read its key history asks the keys** (#500):
+    /// a lost answer from Identity left an `--enroll` server signing with the
+    /// key Identity had retired, and every start ended at `401`. Which key
+    /// Identity renews a token for is which key it holds -- the new one asked
+    /// first, since a lost answer is usually a rotation that went through.
+    #[tokio::test]
+    async fn an_enrolled_endpoint_finds_its_current_key_by_renewing() {
+        let origin = EndpointIdentity::generate();
+        let cfg = P2pConfig {
+            narrowing: Default::default(),
+            identity_url: "https://identity.invalid".into(),
+            identity_http3: false,
+            proxy_url: "https://proxy.invalid".into(),
+            credential: Credential::Enrollment(Enrollment::new("ek_test")),
+            protocol: "p".into(),
+            device_name: None,
+            token_ttl: None,
+            endpoint: origin.clone(),
+        };
+        let Credential::Enrollment(enrollment) = &cfg.credential else {
+            unreachable!()
+        };
+        for (holds_new, expected, renewals) in [
+            (Some(true), "new", vec!["new"]),
+            (Some(false), "old", vec!["new", "old"]),
+            (None, "neither", vec!["new", "old"]),
+        ] {
+            let new = MlDsaKey::generate();
+            let new_jkt = new.jkt();
+            let asked = std::sync::Arc::default();
+            let client = IdentityClient::new(Holds {
+                holds_new,
+                asked: std::sync::Arc::clone(&asked),
+            });
+            let current = key_that_renews(&client, &cfg, enrollment, NextKey::MlDsa65(new)).await;
+            let read = match &current {
+                CurrentKey::Thumbprint(jkt) if *jkt == new_jkt => "new",
+                CurrentKey::Thumbprint(jkt) if *jkt == origin.jkt() => "old",
+                CurrentKey::Failed(_) => "neither",
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(read, expected, "{holds_new:?}: {current:?}");
+            let asked = asked.lock().unwrap();
+            let by: Vec<&str> = asked
+                .iter()
+                .map(|a| a.rsplit(' ').next().unwrap())
+                .collect();
+            assert_eq!(by, renewals, "{asked:?}");
+            assert!(
+                asked
+                    .iter()
+                    .all(|a| a.contains("/v1/tokens/endpoint/refresh by")),
+                "{asked:?}"
+            );
+        }
+    }
+
+    /// An ML-DSA key -- one rotated to, with the key history beside it -- is
+    /// read with the ID beside it, and signs for that name; without the ID it
+    /// is refused, since no name can be derived from it. Neither load writes
+    /// anything.
     #[test]
     fn an_ml_dsa_key_signs_for_its_stored_id() {
         let path = scratch_key("ml-dsa");
@@ -2250,6 +2653,10 @@ mod tests {
         let key = MlDsaKey::generate();
         std::fs::write(&path, key.to_key_file().as_bytes()).unwrap();
         let id_path = endpoint_id_path(&path);
+        let history = crate::key_continuity::KeyContinuity::beside(&path)
+            .log_path()
+            .to_path_buf();
+        std::fs::write(&history, b"{}").unwrap();
 
         for loaded in [load_endpoint(&path), load_or_generate_endpoint(&path)] {
             let text = format!("{:#}", loaded.unwrap_err());
@@ -2273,6 +2680,7 @@ mod tests {
         }
         // Not overwritten with a PEM.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), *key.to_key_file());
+        let _ = std::fs::remove_file(&history);
         cleanup(&path);
     }
 
@@ -2280,7 +2688,13 @@ mod tests {
     /// gets the key that stayed, and the ID beside it is that key's.
     #[test]
     fn racing_first_starts_agree_on_one_endpoint() {
-        for round in 0..20 {
+        // An ML-DSA key too, whose ID cannot be derived once it has a
+        // history: a start that reads the key before its ID is written takes
+        // it as the first key it is.
+        for (round, alg) in (0..20)
+            .map(|r| (r, KeyAlg::Es256))
+            .chain((20..30).map(|r| (r, KeyAlg::MlDsa65)))
+        {
             let path = scratch_key(&format!("race-{round}"));
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
             let ids: Vec<String> = (0..8)
@@ -2288,7 +2702,7 @@ mod tests {
                     let (path, barrier) = (path.clone(), barrier.clone());
                     std::thread::spawn(move || {
                         barrier.wait();
-                        load_or_generate_endpoint(&path)
+                        load_or_generate_endpoint_with(&path, alg)
                             .unwrap()
                             .endpoint_id()
                             .to_owned()
@@ -2300,6 +2714,7 @@ mod tests {
                 .collect();
             assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
             assert_eq!(load_endpoint(&path).unwrap().endpoint_id(), ids[0]);
+            assert_eq!(load_endpoint(&path).unwrap().alg(), alg);
             cleanup(&path);
         }
     }
