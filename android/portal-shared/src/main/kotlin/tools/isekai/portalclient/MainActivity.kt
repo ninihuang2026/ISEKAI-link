@@ -1492,8 +1492,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            for ((who, text) in chatLog) {
-                ChatBubble(who, text)
+            for ((index, entry) in chatLog.withIndex()) {
+                // The newest reply is still being written while a send is.
+                ChatBubble(entry.first, entry.second, streaming = busy && index == chatLog.lastIndex)
             }
         }
 
@@ -1742,7 +1743,7 @@ private fun EndpointOpenProblem(why: String, onTryAgain: () -> Unit, onStartNew:
  * "error" label so it isn't told apart by colour alone.
  */
 @Composable
-private fun ChatBubble(who: String, text: String) {
+private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
     val mine = who == "you"
     if (!mine) {
         val isError = who == "error"
@@ -1753,11 +1754,27 @@ private fun ChatBubble(who: String, text: String) {
             if (isError) {
                 Text(who, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             }
-            Text(
-                text.ifEmpty { "…" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-            )
+            if (isError || text.isEmpty()) {
+                Text(
+                    text.ifEmpty { "…" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
+            } else {
+                // Fenced code (```) shows as a code block; the rest as text.
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (part in splitReply(text, streaming)) {
+                        when (part) {
+                            is ReplyPart.Prose -> Text(
+                                part.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            is ReplyPart.Code -> CodeBlock(part.lang, part.code)
+                        }
+                    }
+                }
+            }
         }
         return
     }
