@@ -166,8 +166,16 @@ private sealed interface SessionNews {
  * enough to hit it. The raw text names neither way out and talks about
  * `--organization`, a flag this app does not have.
  */
+/**
+ * Identity's "could not verify", as `isekai-p2p` explains it: a bad signature,
+ * or an Endpoint it does not find in the tenant the token names. Pairing
+ * registers on it (#542); otherwise it is the sign-in hint below.
+ */
+private fun isIdentityCouldNotVerify(e: Throwable): Boolean =
+    e.message?.contains("Identity could not verify") == true
+
 private fun signInMismatchHint(e: Throwable): String? =
-    if (e.message?.contains("Identity could not verify") == true) {
+    if (isIdentityCouldNotVerify(e)) {
         // **Logged because this is where the original goes.** The status line
         // is the only place an error reaches a person, and the hint takes it
         // over -- so without this the Endpoint ID, and the other reading of
@@ -429,10 +437,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 
     // Endpoint key: a file the core keeps in this app's own directory, with
     // its ID and key history beside it (key continuity P8c) -- see
-    // [openThisEndpoint]. `register` is true only for the launch that
-    // actually makes a fresh key.
+    // [openThisEndpoint]. Registering it is pairing's business: see [pair].
     var opened by remember { mutableStateOf(runCatching { openThisEndpoint(keyFile) }) }
-    var register by remember { mutableStateOf(opened.getOrNull()?.made == true) }
     val endpointId = opened.getOrNull()?.endpointId.orEmpty()
     // Shown, with a way out: nothing that uses the key works until it opens,
     // and a key kept before that cannot be read fails the same way each start.
@@ -481,7 +487,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 auth0Token = "",
                 service = Backend.OLLAMA.service,
                 expectedEndpoint = pairedEndpoint,
-                register = register,
+                register = false,
                 /*
                  * Both of these were fixed inside the FFI and are this app's to
                  * choose now (p2p_sdk_design.md D6). They are passed as "keep
@@ -569,9 +575,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // The two ways on from a key that would not open (#530).
     fun openAgain() {
         opened = runCatching { openThisEndpoint(keyFile) }
-        // A key made by this open is new to Identity, and has to be
-        // registered at pairing -- whatever the failed first open left here.
-        if (opened.getOrNull()?.made == true) register = true
     }
     // A new Endpoint: the server has to be paired with again.
     fun startAsNewEndpoint() {
@@ -580,7 +583,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             forgetEndpoint()
             openThisEndpoint(keyFile)
         }
-        register = opened.getOrNull()?.made == true
         if (opened.isSuccess) {
             // **The pairing goes with the old Endpoint**: the server's grant
             // names it, not this one. Left in place, LocalLine offered Connect
@@ -1098,14 +1100,34 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         scope.launch {
             try {
                 val token = currentAuth0Token()
+                val code = pairingCode.trim()
                 val updated = withContext(Dispatchers.IO) {
-                    pairWithCode(
-                        config = config.copy(auth0Token = token, register = register),
-                        code = pairingCode.trim(),
-                    )
+                    // **Registered when Identity does not know it** (#542).
+                    // Whether it needed registering used to live only in
+                    // the launch that made the key, so a key made and not
+                    // paired before a restart was never registered, and
+                    // every pairing after it was refused -- shown as a
+                    // sign-in mismatch.
+                    //
+                    // Not registering every time: an Endpoint Identity
+                    // knows would then go through registration's own
+                    // refusals (a rate limit, a tenant's limit) on the way
+                    // to a re-pairing that only needs a token. So issue
+                    // first, and register only on Identity's "could not
+                    // verify" -- its answer for an Endpoint it cannot find.
+                    // The code is not spent by then: the token is issued
+                    // before it is sent. For a key registered in another
+                    // tenant the second try answers the same, and the
+                    // sign-in hint is right.
+                    try {
+                        pairWithCode(config = config.copy(auth0Token = token, register = false), code = code)
+                    } catch (e: PortalException) {
+                        if (!isIdentityCouldNotVerify(e)) throw e
+                        Log.i(TAG, "Identity does not know this Endpoint; pairing again, registering it")
+                        pairWithCode(config = config.copy(auth0Token = token, register = true), code = code)
+                    }
                 }
                 config = updated
-                register = false
                 paired = true
                 // **Re-pairing is the documented recovery from a
                 // stale pairing, so make it land.** The redialer
